@@ -1,11 +1,9 @@
-# src/train_ablation_A3.py
 """
 Ablation A3: VLM Adapter Frozen vs. Trainable (at optimal VLM_LAMBDA = 0.1, LOCAL_EPOCHS = 2)
 - Runs the Frozen Adapter federated training (50 rounds, SEED=42).
 - Automatically loads the completed Trainable Adapter baseline from experiments/run_lambda_0.1_ep_2.
 - Saves all Frozen outputs + side-by-side Trainable vs. Frozen comparison CSVs and 300 DPI plots into experiments/A3/.
 """
-
 import os
 import sys
 import time
@@ -13,7 +11,6 @@ import copy
 import random
 import json
 from pathlib import Path
-
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -21,25 +18,20 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader
-
 try:
     from scipy.stats import wilcoxon
     HAS_SCIPY = True
 except ImportError:
     HAS_SCIPY = False
-
 # Ensure project root is in sys.path
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-
 from monai.networks.nets import SegResNet
 from monai.losses import DiceCELoss
-
 from src.dataset import BraTSPreprocDataset
 from src.vlm_adapter import VLMAdapter
 from src.eval_metrics import dice_score, hausdorff95
-
 # ==========================================
 # 1. CONFIGURATION & HYPERPARAMETERS (MATCHES OPTIMAL A2 RUN)
 # ==========================================
@@ -50,7 +42,7 @@ LR = 1e-4
 BATCH_SIZE = 1
 VLM_LAMBDA = 0.1          # Optimal lambda from A2 sweep
 PROJ_DIM = 512
-ADAPTER_TRAINABLE = False # A3 Ablation: Freeze VLMAdapter
+ADAPTER_TRAINABLE = False # Ablation 3: Freeze VLMAdapter
 
 SRC_DIR = Path(__file__).resolve().parent
 PREPROC_DIR = PROJECT_ROOT / "data_preproc"
