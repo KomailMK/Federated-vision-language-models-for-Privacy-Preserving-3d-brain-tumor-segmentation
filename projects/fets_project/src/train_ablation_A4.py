@@ -1,4 +1,3 @@
-# src/train_ablation_A4.py
 import os
 import sys
 import time
@@ -6,7 +5,6 @@ import copy
 import random
 import json
 from pathlib import Path
-
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -14,17 +12,14 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader
-
 try:
     from scipy.stats import wilcoxon
     HAS_SCIPY = True
 except ImportError:
     HAS_SCIPY = False
-
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-
 from monai.networks.nets import SegResNet
 from monai.losses import DiceCELoss
 from src.dataset import BraTSPreprocDataset
@@ -36,10 +31,10 @@ from src.eval_metrics import dice_score, hausdorff95
 # ==========================================
 ROUNDS = 50
 CLIENTS_PER_ROUND = 6
-LOCAL_EPOCHS = 2
+LOCAL_EPOCHS = 2 # Number of local epochs per client update, can be tuned for faster convergence
 LR = 1e-4
 BATCH_SIZE = 1
-VLM_LAMBDA = 0.1
+VLM_LAMBDA = 0.1 # Weight for the VLM loss term in the total loss function
 PROJ_DIM = 512
 
 SRC_DIR = Path(__file__).resolve().parent
