@@ -1,4 +1,4 @@
-# src/train_ablation_A5.py
+
 import os
 import sys
 import time
@@ -7,7 +7,6 @@ import math
 import random
 import json
 from pathlib import Path
-
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -15,17 +14,14 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader
-
 try:
     from scipy.stats import wilcoxon
     HAS_SCIPY = True
 except ImportError:
     HAS_SCIPY = False
-
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-
 from monai.networks.nets import SegResNet
 from monai.losses import DiceCELoss
 from src.dataset import BraTSPreprocDataset
@@ -41,10 +37,10 @@ print("="*60)
 # ==========================================
 ROUNDS = 50
 CLIENTS_PER_ROUND = 6
-LOCAL_EPOCHS = 2
+LOCAL_EPOCHS = 2 # Adjust according to prefrence
 LR = 1e-4
 BATCH_SIZE = 1
-VLM_LAMBDA = 0.1
+VLM_LAMBDA = 0.1 # Weight for VLM loss in total loss computation, adjust the value if needed ( default: 0.1, higher values increase the influence of VLM loss)
 PROJ_DIM = 512
 
 # Differential Privacy Parameters
