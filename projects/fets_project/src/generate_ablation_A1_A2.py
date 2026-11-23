@@ -6,7 +6,6 @@ import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 import seaborn as sns
-
 # ==========================================
 # 1. SETUP PATHS
 # ==========================================
@@ -14,7 +13,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 EXP_DIR = PROJECT_ROOT / "experiments"
 COMP_FIG_DIR = EXP_DIR / "comparison_figures"
 COMP_FIG_DIR.mkdir(parents=True, exist_ok=True)
-
 # Standardize matplotlib styling for academic paper
 plt.rcParams.update({
     "font.size": 11,
@@ -28,7 +26,6 @@ plt.rcParams.update({
     "axes.spines.top": False,
     "axes.spines.right": False,
 })
-
 def parse_run_name(folder_name):
     """Extract lambda and epoch values from folder names (e.g., run_lambda_0.1_ep2)"""
     lam_match = re.search(r"lambda_([0-9.]+)", folder_name)
@@ -45,7 +42,6 @@ def parse_run_name(folder_name):
     # Create a sort key to logically order the runs: Baseline first, then by lambda, then epochs
     sort_key = (lam, ep)
     return lam, ep, label, sort_key
-
 # ==========================================
 # 2. DISCOVER & LOAD RUN DATA
 # ==========================================
@@ -219,7 +215,6 @@ out_fig7 = COMP_FIG_DIR / "3_ablation_bar_comparison.png"
 plt.savefig(out_fig7)
 plt.close()
 print(f"[Placeholder Figure 7] Saved to: {out_fig7}")
-
 # ==========================================
 # 7. GENERATE FIGURE 8: PER-CASE BOXPLOTS
 # ==========================================
@@ -228,7 +223,6 @@ sns.boxplot(
     data=bar_melt, x="Metric", y="Dice_Score", hue="Run_Label",
     ax=ax, palette=palette, showfliers=False
 )
-
 ax.set_title(f"Per-Patient Dice Distribution Across Unseen Test Cases (N = {len(runs[0]['df_cases'])})", fontweight="bold")
 ax.set_xlabel("Tumor Subregion")
 ax.set_ylabel("Dice Similarity Coefficient")
@@ -239,5 +233,4 @@ out_fig8 = COMP_FIG_DIR / "4_ablation_per_case_boxplots.png"
 plt.savefig(out_fig8)
 plt.close()
 print(f"[Placeholder Figure 8] Saved to: {out_fig8}")
-
 print("\nAll files successfully generated and saved!")
