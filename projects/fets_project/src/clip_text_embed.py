@@ -1,10 +1,8 @@
-# src/clip_text_embed.py
 from pathlib import Path
 import json
 import numpy as np
 import torch
 from transformers import CLIPTokenizer, CLIPTextModel
-
 if __name__ == "__main__":
     SRC_DIR = Path(__file__).resolve().parent
     PROJECT_ROOT = SRC_DIR.parent
