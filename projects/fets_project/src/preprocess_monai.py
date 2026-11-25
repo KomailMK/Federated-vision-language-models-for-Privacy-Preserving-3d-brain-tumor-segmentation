@@ -13,7 +13,6 @@ from monai.transforms import (
     ResizeWithPadOrCropd,
     NormalizeIntensityd,
 )
-
 def build_monai_pipeline(target_spacing=(1.0, 1.0, 1.0), target_shape=(128, 128, 128)):
     return Compose([
         # 1. Load 4 modalities into a 4-channel tensor and seg into a 1-channel tensor
@@ -39,14 +38,12 @@ def build_monai_pipeline(target_spacing=(1.0, 1.0, 1.0), target_shape=(128, 128,
         # 6. Center crop or pad around the brain to exact target_shape
         ResizeWithPadOrCropd(keys=["image", "seg"], spatial_size=target_shape),
     ])
-
 def find_file(case_dir, case_id, suffix):
     for candidate in [f"{case_id}_{suffix}.nii.gz", f"{suffix}.nii.gz"]:
         p = case_dir / candidate
         if p.exists():
             return str(p)
     raise FileNotFoundError(f"Missing {suffix} in {case_dir}")
-
 def preprocess_case_monai(case_dir, out_dir, transform, sequences=['t1', 't1ce', 't2', 'flair']):
     case_dir = Path(case_dir)
     case_id = case_dir.name
@@ -67,10 +64,9 @@ def preprocess_case_monai(case_dir, out_dir, transform, sequences=['t1', 't1ce',
     out_path = Path(out_dir) / f"{case_id}.npz"
     np.savez_compressed(out_path, image=image_stack, seg=seg_mask)
     return out_path
-
 if __name__ == "__main__":
-    training_dir = Path(r"C:\Users\komik\Downloads\RESEARCH\projects\fets_project\data_raw\training\MICCAI_FeTS2022_TrainingData")
-    out_dir = Path(r"C:\Users\komik\Downloads\RESEARCH\projects\fets_project\data_preproc\monai")
+    training_dir = Path(r"update to your path accordingly")
+    out_dir = Path(r"update path")
     out_dir.mkdir(parents=True, exist_ok=True)
 
     transform = build_monai_pipeline(target_spacing=(1.0, 1.0, 1.0), target_shape=(128, 128, 128))
