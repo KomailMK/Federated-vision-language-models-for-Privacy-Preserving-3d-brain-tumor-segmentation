@@ -78,8 +78,8 @@ def preprocess_case(case_dir, out_dir, partition_id=None, sequences=['t1', 't1ce
     )
     return out_path
 if __name__ == "__main__":
-    training_dir = Path(r"C:\Users\komik\Downloads\RESEARCH\projects\fets_project\data_raw\training\MICCAI_FeTS2022_TrainingData")
-    out_dir = Path(r"C:\Users\komik\Downloads\RESEARCH\projects\fets_project\data_preproc")
+    training_dir = Path(r"update to your path accordingly")
+    out_dir = Path(r"update to your path accordingly")
     out_dir.mkdir(parents=True, exist_ok=True)
     # Load subjects from partitioning_1.csv (or partitioning_2.csv)
     part_df = pd.read_csv(training_dir / "partitioning_1.csv")
