@@ -1,9 +1,7 @@
-# src/synth_captions.py
 import json
 from pathlib import Path
 import numpy as np
 from scipy.ndimage import center_of_mass
-
 def location_3d(seg):
     """Computes Left/Right, Anterior/Posterior, and Superior/Inferior in 128x128x128 RAS space."""
     mask = seg > 0
@@ -16,21 +14,18 @@ def location_3d(seg):
     ap = "posterior" if cy < sy / 2 else "anterior"
     si = "inferior" if cz < sz / 2 else "superior"
     return hemi, ap, si
-
 def caption_from_seg(seg):
     # In 1x1x1 mm resampled space, 1000 voxels = 1.0 mL (cm^3)
     wt_ml = float((seg > 0).sum()) / 1000.0
     tc_ml = float(np.isin(seg, [1, 3, 4]).sum()) / 1000.0
     et_ml = float(np.isin(seg, [3, 4]).sum()) / 1000.0
     edema_ml = float((seg == 2).sum()) / 1000.0
-
     if wt_ml < 35.0:
         wt_size = "small"
     elif wt_ml < 75.0:
         wt_size = "moderate"
     else:
         wt_size = "large"
-
     if et_ml == 0.0:
         enh_desc = "absent enhancing core (0.0 mL)"
     elif et_ml < 10.0:
@@ -39,7 +34,6 @@ def caption_from_seg(seg):
         enh_desc = f"moderate enhancing core ({et_ml:.1f} mL)"
     else:
         enh_desc = f"extensive enhancing core ({et_ml:.1f} mL)"
-
     edema_ratio = (edema_ml / wt_ml * 100.0) if wt_ml > 0 else 0.0
     edema_desc = "marked" if edema_ratio > 60.0 else ("moderate" if edema_ratio > 30.0 else "minimal")
 
