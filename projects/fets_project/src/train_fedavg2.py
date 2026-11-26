@@ -31,7 +31,7 @@ from src.eval_metrics import dice_score, hausdorff95
 
 ROUNDS = 50
 CLIENTS_PER_ROUND = 6
-LOCAL_EPOCHS = 2
+LOCAL_EPOCHS = 2 # Number of local training epochs per round, adjust as needed for your ablation study
 LR = 1e-4
 BATCH_SIZE = 1
 VLM_LAMBDA = 0.1  # Sweep (e.g., 0.0, 0.05, 0.1, 0.2) for your paper's ablation study
