@@ -2,7 +2,6 @@
 import torch.nn as nn
 import torch.nn.functional as F
 import torch
-
 class VLMAdapter(nn.Module):
     """
     Small adapter that maps encoder bottleneck features to a vector aligned with CLIP text embeddings.
@@ -16,7 +15,6 @@ class VLMAdapter(nn.Module):
             nn.ReLU(inplace=True),
             nn.Linear(proj_dim, proj_dim)
         )
-
     def forward(self, x):
         x = self.pool(x)          # B, C, 1,1,1
         x = self.fc(x)           # B, proj_dim
