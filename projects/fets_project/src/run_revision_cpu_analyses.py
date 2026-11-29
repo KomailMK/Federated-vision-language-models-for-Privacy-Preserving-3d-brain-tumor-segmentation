@@ -649,16 +649,13 @@ axes[1].set_ylabel("Enhancing Tumor (ET) Dice Score")
 axes[1].set_title("(B) Robustness Under Extreme Client Skew: Mega-Sites vs. Long-Tail")
 axes[1].grid(axis="y", linestyle=":", alpha=0.6)
 axes[1].legend(fontsize=8.5, loc="upper right")
-
 plt.tight_layout()
 plt.savefig(REV_FIG_DIR / "Figure_R3_Per_Client_Fairness_and_LongTail.png", dpi=300)
 plt.close()
-
 # ==============================================================================
 # 4. RIGOROUS STATISTICAL ANALYSIS: 95% CIs, HOLM-BONFERRONI, EFFECT SIZES & PER-CLASS HD95
 # ==============================================================================
 print("\n[4/5] Computing 95% Bootstrap CIs, Holm-Bonferroni Corrections, Effect Sizes & Per-Class HD95...")
-
 def bootstrap_ci(arr, n_boot=5000, seed=42):
     arr = np.asarray(arr, dtype=np.float64)
     arr = arr[~np.isnan(arr)]
@@ -667,7 +664,6 @@ def bootstrap_ci(arr, n_boot=5000, seed=42):
     means = arr[idx].mean(axis=1)
     lo, hi = np.percentile(means, [2.5, 97.5])
     return float(arr.mean()), float(arr.std(ddof=1)), float(lo), float(hi)
-
 def paired_effect_sizes(x, y):
     """Computes paired Cohen's d_z and matched-pairs rank-biserial correlation r_rb for (y - x)."""
     diff = np.asarray(y, dtype=np.float64) - np.asarray(x, dtype=np.float64)
@@ -680,7 +676,6 @@ def paired_effect_sizes(x, y):
     w_minus = np.sum(ranks[non_zero < 0])
     r_rb = float((w_plus - w_minus) / (w_plus + w_minus))
     return dz, r_rb
-
 comprehensive_table_rows = []
 for m_name, df_m in loaded_dfs.items():
     row_dict = {"Configuration": m_name}
@@ -688,7 +683,6 @@ for m_name, df_m in loaded_dfs.items():
         m, s, lo, hi = bootstrap_ci(df_m[col].values)
         row_dict[f"{short}_Mean_SD"] = f"{m:.4f} ± {s:.4f}"
         row_dict[f"{short}_95CI"] = f"[{lo:.4f}, {hi:.4f}]"
-
     # Per-class HD95 (Both penalized full 246-case and clean non-empty surface HD95)
     for col, short in [("HD95_Whole", "WT_HD95"), ("HD95_Core", "TC_HD95"), ("HD95_Enh", "ET_HD95")]:
         clean_vals = df_m[col].replace([np.inf, -np.inf, 373.13], np.nan).dropna().values
@@ -696,16 +690,13 @@ for m_name, df_m in loaded_dfs.items():
         m_p, s_p, lo_p, hi_p = bootstrap_ci(df_m[col].values)
         row_dict[f"{short}_Clean_mm"] = f"{m_c:.2f} ± {s_c:.2f} [{lo_c:.2f}, {hi_c:.2f}]"
         row_dict[f"{short}_Penalized_mm"] = f"{m_p:.2f} ± {s_p:.2f}"
-
     mean_hd_clean = df_m[["HD95_Whole", "HD95_Core", "HD95_Enh"]].replace([np.inf, -np.inf, 373.13], np.nan).mean(axis=1).dropna().values
     m_mc, s_mc, lo_mc, hi_mc = bootstrap_ci(mean_hd_clean)
     row_dict["Mean_HD95_Clean_mm"] = f"{m_mc:.2f} ± {s_mc:.2f} [{lo_mc:.2f}, {hi_mc:.2f}]"
     comprehensive_table_rows.append(row_dict)
-
 df_comp_ci = pd.DataFrame(comprehensive_table_rows)
 df_comp_ci.to_csv(REV_OUT_DIR / "Q9_comprehensive_metrics_with_95CI_and_per_class_HD95.csv", index=False)
 print(df_comp_ci[["Configuration", "TC_Dice_Mean_SD", "TC_Dice_95CI", "ET_Dice_Mean_SD", "ET_Dice_95CI", "Mean_Dice_Mean_SD", "Mean_Dice_95CI"]].to_string(index=False))
-
 # Multiple hypothesis testing table (Holm-Bonferroni & Benjamini-Hochberg FDR + Effect Sizes)
 hypothesis_tests = [
     ("A3: Frozen vs. Trainable Adapter (WT Dice)", df_a3["Dice_Whole"], df_a2["Dice_Whole"]),
@@ -733,7 +724,6 @@ hypothesis_tests = [
     ("A8: DP-Fed-VLM Seed=123 vs. Vision-Only Baseline (TC Dice)", df_vis["Dice_Core"], df_a8["Dice_Core"]),
     ("A8: DP-Fed-VLM Seed=123 vs. Vision-Only Baseline (ET Dice)", df_vis["Dice_Enh"], df_a8["Dice_Enh"]),
 ]
-
 stat_rows = []
 for name, x_s, y_s in hypothesis_tests:
     # Ensure aligned by Subject_ID
@@ -750,9 +740,7 @@ for name, x_s, y_s in hypothesis_tests:
         "Cohens_dz": round(dz, 4),
         "Rank_Biserial_r": round(r_rb, 4),
     })
-
 df_stats = pd.DataFrame(stat_rows)
-
 # Apply Holm-Bonferroni within each 4-subregion ablation family (M = 4 regions per ablation)
 for start_i in [0, 4, 8, 16]:
     sub_p = df_stats.loc[start_i:start_i+3, "Raw_p_value"].values
@@ -773,7 +761,6 @@ for start_i in [0, 4, 8, 16]:
         bh_p[orig_idx] = running_min
     df_stats.loc[start_i:start_i+3, "Holm_Bonferroni_p"] = np.round(holm_p, 4)
     df_stats.loc[start_i:start_i+3, "BH_FDR_q"] = np.round(bh_p, 4)
-
 # For the 2 extra vs Vision Baseline tests (indices 12:13) and 2 A6 ET tests (indices 14:15)
 for start_2 in [12, 14]:
     sub_p2 = df_stats.loc[start_2:start_2+1, "Raw_p_value"].values
