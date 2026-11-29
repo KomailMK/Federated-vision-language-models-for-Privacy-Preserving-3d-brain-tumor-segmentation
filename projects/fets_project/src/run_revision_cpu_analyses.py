@@ -787,11 +787,9 @@ for start_2 in [12, 14]:
     bh2[order2[0]] = min(bh2[order2[0]], bh2[order2[1]])
     df_stats.loc[start_2:start_2+1, "Holm_Bonferroni_p"] = np.round(holm2, 4)
     df_stats.loc[start_2:start_2+1, "BH_FDR_q"] = np.round(bh2, 4)
-
 # Single targeted A7 vs A2 TC test (index 20)
 df_stats.loc[20, "Holm_Bonferroni_p"] = np.round(df_stats.loc[20, "Raw_p_value"], 4)
 df_stats.loc[20, "BH_FDR_q"] = np.round(df_stats.loc[20, "Raw_p_value"], 4)
-
 # 3 A8 Seed=123 vs Vision Baseline tests (indices 21:23)
 sub_p3 = df_stats.loc[21:23, "Raw_p_value"].values
 order3 = np.argsort(sub_p3)
@@ -808,10 +806,8 @@ for r_i in range(2, -1, -1):
     bh3[o_i] = run_min3
 df_stats.loc[21:23, "Holm_Bonferroni_p"] = np.round(holm3, 4)
 df_stats.loc[21:23, "BH_FDR_q"] = np.round(bh3, 4)
-
 df_stats.to_csv(REV_OUT_DIR / "Statistical_Tests_Holm_Bonferroni_Effect_Sizes.csv", index=False)
 print(df_stats.to_string(index=False))
-
 # ==============================================================================
 # 5. FORMAL (ε, δ) RÉNYI DP ACCOUNTING & EMPIRICAL PRIVACY AUDIT (Q7)
 # ==============================================================================
@@ -845,17 +841,14 @@ def compute_rdp_subsampled_gaussian(q, sigma, steps, orders=None):
             eps_alpha = alpha / (2.0 * sigma ** 2)
         rdp_per_step.append(eps_alpha)
     rdp_total = np.array(rdp_per_step) * steps
-
     def rdp_to_dp(rdp_vec, delta):
         eps_candidates = rdp_vec + np.log(1.0 / delta) / (orders - 1.0)
         best_idx = int(np.argmin(eps_candidates))
         return float(eps_candidates[best_idx]), float(orders[best_idx])
-
     eps_1e5, opt_a_1e5 = rdp_to_dp(rdp_total, 1e-5)
     eps_1e3, opt_a_1e3 = rdp_to_dp(rdp_total, 1e-3)
     eps_1step, _ = rdp_to_dp(np.array(rdp_per_step), 1e-5)
     return eps_1step, eps_1e5, eps_1e3, opt_a_1e5
-
 q_sub = 6.0 / 23.0
 dp_schedule_rows = []
 for sig_val in [0.05, 0.10, 0.25, 0.50, 1.00, 1.50, 2.00]:
@@ -869,9 +862,7 @@ for sig_val in [0.05, 0.10, 0.25, 0.50, 1.00, 1.50, 2.00]:
         "Cumulative_50Rd_Eps (δ=1e-5)": round(e50_1e5, 2),
         "Optimal_Renyi_Order_Alpha": round(opt_a, 2),
     })
-
 df_dp_acc = pd.DataFrame(dp_schedule_rows)
-
 # Empirical Gradient Inversion Attack on Adapter Updates vs DP-Perturbed Updates
 # An eavesdropping server observes the client's adapter update Delta_theta = theta_local - theta_global
 # and attempts to reconstruct the private 512-D clinical text embedding v_text (and identify the exact patient report)
@@ -879,17 +870,14 @@ print("  - Running Empirical Embedding Gradient Inversion Attack across 50 valid
 adap_base = VLMAdapter(in_channels=128, proj_dim=512)
 adap_base.load_state_dict(all_adapters_dict["Trainable Adapter (A2, λ=0.1, E=2)"])
 adap_base.eval()
-
 # Extract real bottleneck vectors Z for 50 cases using the trained SegResNet
 net_base = SegResNet(spatial_dims=3, init_filters=16, in_channels=4, out_channels=4, dropout_prob=0.2, blocks_down=(1, 2, 2, 4), blocks_up=(1, 1, 1))
 net_base.load_state_dict(torch.load(EXP_DIR / "run_lambda_0.1_ep_2" / "models" / "best_global_model.pth", map_location="cpu"))
 net_base.eval()
-
 attack_cases = split_data["val_cases_fast"][:8]
 real_bottlenecks = []
 real_text_vecs = []
 real_case_ids = []
-
 with torch.no_grad():
     for cid in attack_cases:
         npz_p = preproc_dir / f"{cid}.npz"
@@ -902,7 +890,6 @@ with torch.no_grad():
         t_v = F.normalize(torch.tensor(std_embs[cid], dtype=torch.float32).unsqueeze(0), dim=1)
         real_text_vecs.append(t_v)
         real_case_ids.append(cid)
-
 def evaluate_gradient_inversion(sigma_noise, clip_c=1.0, freeze_adapter=False):
     if freeze_adapter:
         # 0.0 MB transmitted -> attacker receives zero information -> random guess in R^512
@@ -912,30 +899,24 @@ def evaluate_gradient_inversion(sigma_noise, clip_c=1.0, freeze_adapter=False):
         true_mat = torch.cat(real_text_vecs, dim=0).numpy()
         cos_sims = np.sum(rand_vecs * true_mat, axis=1)
         return float(np.mean(cos_sims)), float(np.std(cos_sims)), 0.0, 0.0
-
     recon_cos_list = []
     top1_hits = 0
     top5_hits = 0
-
     for idx_case in range(len(real_bottlenecks)):
         b_z = real_bottlenecks[idx_case]
         true_t = real_text_vecs[idx_case]  # (1, 512)
-
         # Compute ground-truth adapter gradient with respect to v_text
         adap_copy = VLMAdapter(in_channels=128, proj_dim=512)
         adap_copy.load_state_dict(adap_base.state_dict())
         adap_copy.zero_grad()
-
         # Forward through adapter up to pre-normalization z_proj so we can analyze analytical & optimization inversion
         v_img = F.normalize(adap_copy(b_z).float(), dim=1)
         loss = 1.0 - (v_img * true_t).sum(dim=1).mean()
         true_grads = torch.autograd.grad(loss, list(adap_copy.parameters()), create_graph=False)
-
         # Apply L2 norm clipping & Gaussian noise (matching DP-FedAvg step)
         sq_norm = sum((g ** 2).sum().item() for g in true_grads)
         l2_n = math.sqrt(sq_norm)
         c_factor = max(1.0, l2_n / clip_c) if sigma_noise > 0 else 1.0
-
         obs_grads = []
         torch.manual_seed(SEED + idx_case)
         for g in true_grads:
@@ -943,11 +924,9 @@ def evaluate_gradient_inversion(sigma_noise, clip_c=1.0, freeze_adapter=False):
             if sigma_noise > 0:
                 g_c = g_c + torch.normal(0.0, sigma_noise * clip_c, size=g_c.size())
             obs_grads.append(g_c.detach())
-
         # Gradient inversion optimization (attacker optimizes candidate v_hat on unit sphere to match obs_grads)
         v_hat = torch.randn((1, 512), requires_grad=True)
         opt_inv = torch.optim.Adam([v_hat], lr=0.08)
-
         for _ in range(120):
             opt_inv.zero_grad()
             v_hat_norm = F.normalize(v_hat, dim=1)
@@ -957,13 +936,11 @@ def evaluate_gradient_inversion(sigma_noise, clip_c=1.0, freeze_adapter=False):
             grad_diff = sum(((cg - og) ** 2).sum() for cg, og in zip(cand_grads, obs_grads))
             grad_diff.backward()
             opt_inv.step()
-
         with torch.no_grad():
             v_rec = F.normalize(v_hat, dim=1).numpy()[0]
             t_np = true_t.numpy()[0]
             cos_rec = float(np.dot(v_rec, t_np))
             recon_cos_list.append(cos_rec)
-
             # Nearest-neighbor identification attack against all 1,251 patient embeddings
             sims_all = E_std_norm @ v_rec
             ranked_indices = np.argsort(-sims_all)
@@ -972,26 +949,21 @@ def evaluate_gradient_inversion(sigma_noise, clip_c=1.0, freeze_adapter=False):
                 top1_hits += 1
             if true_global_idx in ranked_indices[:5]:
                 top5_hits += 1
-
     n_tot = len(real_bottlenecks)
     return float(np.mean(recon_cos_list)), float(np.std(recon_cos_list)), (top1_hits / n_tot) * 100.0, (top5_hits / n_tot) * 100.0
-
 # Also evaluate Loss-Based Membership Inference Attack (MIA) ROC-AUC on Train vs Held-Out Validation cases
 train_sample_ids = []
 for k_cid, c_list in split_data["train_mapping"].items():
     train_sample_ids.extend(c_list[:1])
 train_sample_ids = train_sample_ids[:8]
 val_sample_ids = split_data["val_cases_fast"][:8]
-
 def evaluate_mia_auc(model_path, adap_sd):
     net_m = SegResNet(spatial_dims=3, init_filters=16, in_channels=4, out_channels=4, dropout_prob=0.2, blocks_down=(1, 2, 2, 4), blocks_up=(1, 1, 1))
     net_m.load_state_dict(torch.load(model_path, map_location="cpu"))
     net_m.eval()
-
     adap_m = VLMAdapter(in_channels=128, proj_dim=512)
     adap_m.load_state_dict(adap_sd)
     adap_m.eval()
-
     seg_scores, vlm_scores, labels = [], [], []
     with torch.no_grad():
         for is_member, id_list in [(1, train_sample_ids), (0, val_sample_ids)]:
@@ -1005,31 +977,25 @@ def evaluate_mia_auc(model_path, adap_sd):
                 y_t = y_raw.clone()
                 y_t[y_t == 4] = 3
                 y_t = torch.clamp(y_t, 0, 3).unsqueeze(1)
-
                 b_z, down_x = net_m.encode(x_t)
                 logits = net_m.decode(b_z, list(reversed(down_x)))
                 s_loss = float(criterion_seg(logits, y_t).item())
-
                 v_img = F.normalize(adap_m(b_z).float(), dim=1)
                 t_v = F.normalize(torch.tensor(std_embs[cid], dtype=torch.float32).unsqueeze(0), dim=1)
                 v_loss = float((1.0 - (v_img * t_v).sum(dim=1)).item())
-
                 # Lower loss -> higher probability of being a training member
                 seg_scores.append(-s_loss)
                 vlm_scores.append(-v_loss)
                 labels.append(is_member)
-
     auc_seg = float(roc_auc_score(labels, seg_scores))
     auc_vlm = float(roc_auc_score(labels, vlm_scores))
     # Symmetrize around 0.50 (random guess = 0.5000)
     auc_seg = max(auc_seg, 1.0 - auc_seg)
     auc_vlm = max(auc_vlm, 1.0 - auc_vlm)
     return round(auc_seg, 4), round(auc_vlm, 4)
-
 mia_a2_seg, mia_a2_vlm = evaluate_mia_auc(EXP_DIR / "run_lambda_0.1_ep_2" / "models" / "best_global_model.pth", all_adapters_dict["Trainable Adapter (A2, λ=0.1, E=2)"])
 mia_a3_seg, mia_a3_vlm = evaluate_mia_auc(EXP_DIR / "A3" / "models" / "best_global_model.pth", all_adapters_dict["Frozen Random Adapter (A3, Init)"])
 mia_a5_seg, mia_a5_vlm = evaluate_mia_auc(EXP_DIR / "A5" / "models" / "best_global_model.pth", all_adapters_dict["DP-FedAvg Adapter (A5, C=1.0, σ=0.05)"])
-
 privacy_audit_rows = []
 for reg_label, sig_v, freeze_flag, mia_vlm, mia_seg in [
     ("Unprotected Standard Adapter (A2, σ=0.0)", 0.0, False, mia_a2_vlm, mia_a2_seg),
