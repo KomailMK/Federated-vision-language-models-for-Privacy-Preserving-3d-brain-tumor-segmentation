@@ -349,17 +349,14 @@ for name, sd in all_adapters_dict.items():
         "Frobenius_Norm_W_eff": round(float(np.linalg.norm(W_eff, "fro")), 4),
         "Cosine_Isometry_RMSE": round(jl_rmse, 4),
     })
-
 df_svd = pd.DataFrame(svd_records)
 df_svd.to_csv(REV_OUT_DIR / "Q5_adapter_svd_conditioning_analysis.csv", index=False)
 print(df_svd[["Adapter_Regime", "W1_Cond_Number", "Effective_Cond_Number", "Stable_Rank_128", "Cosine_Isometry_RMSE"]].to_string(index=False))
-
 # Empirical Gradient Flow & Bottleneck Cosine Alignment on Real Validation MRI Scans
 preproc_dir = PROJECT_ROOT / "data_preproc"
 with open(EXP_DIR / "train_val_split.json", "r") as f:
     split_data = json.load(f)
 sample_val_cases = split_data["val_cases_fast"][:4]  # 4 stratified validation cases across clients for fast CPU 3D forward pass
-
 grad_diag_rows = []
 regimes_to_test = [
     ("Trainable Adapter (A2)", EXP_DIR / "run_lambda_0.1_ep_2" / "models" / "best_global_model.pth", all_adapters_dict["Trainable Adapter (A2, λ=0.1, E=2)"]),
@@ -368,25 +365,20 @@ regimes_to_test = [
     ("Shuffled-Caption Adapter (A6)", EXP_DIR / "A6" / "models" / "best_global_model.pth", all_adapters_dict.get("Shuffled-Caption Adapter (A6, λ=0.1)", all_adapters_dict["Trainable Adapter (A2, λ=0.1, E=2)"])),
     ("Orthogonal Fixed Adapter (A7)", EXP_DIR / "A7" / "models" / "best_global_model.pth", all_adapters_dict["Orthogonal Fixed Adapter (A7 Control)"]),
 ]
-
 criterion_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
-
 for reg_label, model_p, adap_sd in regimes_to_test:
     if not model_p.exists():
         continue
     net = SegResNet(spatial_dims=3, init_filters=16, in_channels=4, out_channels=4, dropout_prob=0.2, blocks_down=(1, 2, 2, 4), blocks_up=(1, 1, 1))
     net.load_state_dict(torch.load(model_p, map_location="cpu"))
     net.eval()
-
     adap = VLMAdapter(in_channels=128, proj_dim=512)
     adap.load_state_dict(adap_sd)
     adap.eval()
-
     cos_scores = []
     grad_z_vlm_norms = []
     grad_z_seg_norms = []
     grad_w_adap_norms = []
-
     for cid in sample_val_cases:
         npz_p = preproc_dir / f"{cid}.npz"
         if not npz_p.exists():
@@ -397,32 +389,25 @@ for reg_label, model_p, adap_sd in regimes_to_test:
         y_t = y_raw.clone()
         y_t[y_t == 4] = 3
         y_t = torch.clamp(y_t, 0, 3).unsqueeze(1)
-
         t_vec = torch.tensor(std_embs[cid], dtype=torch.float32).unsqueeze(0)
         t_vec = F.normalize(t_vec, dim=1)
-
         bottleneck, down_x = net.encode(x_t)
         bottleneck = bottleneck.detach().requires_grad_(True)
         down_x_rev = list(reversed(down_x))
         logits = net.decode(bottleneck, down_x_rev)
-
         seg_loss = criterion_seg(logits, y_t)
         grad_z_seg = torch.autograd.grad(seg_loss, bottleneck, retain_graph=True)[0]
         grad_z_seg_norms.append(float(grad_z_seg.norm(2).item()))
-
         adap.zero_grad()
         v_img = F.normalize(adap(bottleneck).float(), dim=1)
         cos_sim = float((v_img * t_vec).sum(dim=1).item())
         cos_scores.append(cos_sim)
-
         vlm_loss = 1.0 - (v_img * t_vec).sum(dim=1).mean()
         grads = torch.autograd.grad(0.1 * vlm_loss, [bottleneck] + list(adap.parameters()), retain_graph=False)
         grad_z_vlm = grads[0]
         grad_z_vlm_norms.append(float(grad_z_vlm.norm(2).item()))
-
         w_norm = math.sqrt(sum(g.norm(2).item() ** 2 for g in grads[1:]))
         grad_w_adap_norms.append(w_norm)
-
     grad_diag_rows.append({
         "Regime": reg_label,
         "Cosine_Alignment_Mean_SD": f"{np.mean(cos_scores):.4f} ± {np.std(cos_scores):.4f}",
@@ -431,14 +416,11 @@ for reg_label, model_p, adap_sd in regimes_to_test:
         "VLM_to_Seg_Bottleneck_Grad_Ratio_%": f"{(np.mean(grad_z_vlm_norms)/np.mean(grad_z_seg_norms))*100:.2f}%",
         "Adapter_Param_Grad_Norm": "0.0000 (Frozen)" if "Frozen" in reg_label or "Orthogonal" in reg_label else f"{np.mean(grad_w_adap_norms):.4f}",
     })
-
 df_grad_diag = pd.DataFrame(grad_diag_rows)
 df_grad_diag.to_csv(REV_OUT_DIR / "Q5_gradient_flow_diagnostics.csv", index=False)
 print(df_grad_diag.to_string(index=False))
-
 # Plot Figure R2: Singular Value Spectrum & Gradient Diagnostics
 fig, axes = plt.subplots(1, 2, figsize=(13, 4.8), dpi=300)
-
 plot_colors = {
     "Frozen Random Adapter (A3, Init)": "#e6ab02",
     "Trainable Adapter (A2, λ=0.1, E=2)": "#2b5c8f",
@@ -449,13 +431,11 @@ plot_colors = {
 for name, s_vals in singular_spectra_comp.items():
     if name in plot_colors:
         axes[0].plot(np.arange(1, len(s_vals) + 1), s_vals, label=name, linewidth=2.0, color=plot_colors[name])
-
 axes[0].set_title("(A) Effective Composite Adapter (W₂W₁) Singular Value Spectrum")
 axes[0].set_xlabel("Singular Value Index (1 to 128)")
 axes[0].set_ylabel("Singular Value Magnitude (σᵢ)")
 axes[0].grid(True, linestyle=":", alpha=0.6)
 axes[0].legend(fontsize=8.2, loc="upper right")
-
 reg_names_short = ["Trainable\n(A2)", "Frozen Random\n(A3)", "DP-FedAvg\n(A5)", "Orthogonal\nControl (A7)"]
 cond_vals = [
     df_svd.loc[df_svd["Adapter_Regime"] == "Trainable Adapter (A2, λ=0.1, E=2)", "Effective_Cond_Number"].values[0],
@@ -469,7 +449,6 @@ srank_vals = [
     df_svd.loc[df_svd["Adapter_Regime"] == "DP-FedAvg Adapter (A5, C=1.0, σ=0.05)", "Stable_Rank_128"].values[0],
     df_svd.loc[df_svd["Adapter_Regime"] == "Orthogonal Fixed Adapter (A7 Control)", "Stable_Rank_128"].values[0],
 ]
-
 x_idx = np.arange(len(reg_names_short))
 w_bar = 0.35
 b_cond = axes[1].bar(x_idx - w_bar/2, cond_vals, w_bar, label="Spectral Condition Number κ(W₂W₁) [Lower=Better]", color="#d95f02", edgecolor="black")
@@ -477,7 +456,6 @@ b_rank = axes[1].bar(x_idx + w_bar/2, srank_vals, w_bar, label="Stable Rank sr(W
 for bar in list(b_cond) + list(b_rank):
     h = bar.get_height()
     axes[1].annotate(f"{h:.1f}", xy=(bar.get_x() + bar.get_width()/2, h), xytext=(0, 3), textcoords="offset points", ha="center", va="bottom", fontsize=8.5, fontweight="bold")
-
 axes[1].set_title("(B) Spectral Conditioning vs. Stable Rank Across Regimes")
 axes[1].set_xticks(x_idx)
 axes[1].set_xticklabels(reg_names_short, fontweight="bold")
@@ -485,16 +463,13 @@ axes[1].set_ylabel("Metric Value")
 axes[1].set_ylim(0, max(max(cond_vals), max(srank_vals)) * 1.18)
 axes[1].grid(axis="y", linestyle=":", alpha=0.6)
 axes[1].legend(fontsize=8.5, loc="upper left")
-
 plt.tight_layout()
 plt.savefig(REV_FIG_DIR / "Figure_R2_Adapter_SVD_and_Gradient_Diagnostics.png", dpi=300)
 plt.close()
-
 # ==============================================================================
 # 3. PER-CLIENT FAIRNESS & MEGA-CLIENT VS LONG-TAIL ANALYSIS (Q6)
 # ==============================================================================
 print("\n[3/5] Computing Per-Client Fairness, Worst-Case & Mega vs Long-Tail Metrics (Q6)...")
-
 model_csv_paths = {
     "Baseline (λ=0.0, E=2)": EXP_DIR / "run_lambda_0.0_ep_2" / "final_per_case_metrics.csv",
     "Fed-VLM (λ=0.1, E=1)": EXP_DIR / "run_lambda_0.1_ep_1" / "final_per_case_metrics.csv",
@@ -508,14 +483,12 @@ model_csv_paths = {
     "Frozen Orthogonal (A7)": EXP_DIR / "A7" / "final_per_case_metrics_orthogonal.csv",
     "DP-Fed-VLM Seed=123 (A8)": EXP_DIR / "A8" / "final_per_case_metrics_seed_123.csv",
 }
-
 loaded_dfs = {}
 for m_name, p in model_csv_paths.items():
     df_m = pd.read_csv(p)
     df_m["Partition_ID"] = df_m["Partition_ID"].astype(int)
     df_m["Subject_ID"] = df_m["Subject_ID"].astype(str)
     loaded_dfs[m_name] = df_m
-
 # Build Per-Client Fairness Table across the 21 active validation clients (clients with >=5 total cases)
 df_vis = loaded_dfs["Baseline (λ=0.0, E=2)"]
 df_a2 = loaded_dfs["Fed-VLM (λ=0.1, E=2) [A2]"]
@@ -525,7 +498,6 @@ df_a5 = loaded_dfs["DP-Fed-VLM (A5)"]
 df_a6 = loaded_dfs["Shuffled Captions (A6)"]
 df_a7 = loaded_dfs["Frozen Orthogonal (A7)"]
 df_a8 = loaded_dfs["DP-Fed-VLM Seed=123 (A8)"]
-
 per_client_rows = []
 for cid in sorted(df_vis["Partition_ID"].unique()):
     s_vis = df_vis[df_vis["Partition_ID"] == cid]
@@ -533,10 +505,8 @@ for cid in sorted(df_vis["Partition_ID"].unique()):
     s_a3 = df_a3[df_a3["Partition_ID"] == cid]
     s_a4 = df_a4[df_a4["Partition_ID"] == cid]
     s_a5 = df_a5[df_a5["Partition_ID"] == cid]
-
     n_val_c = len(s_vis)
     tier_str = "Mega-Client" if cid in [1, 18] else "Long-Tail"
-
     per_client_rows.append({
         "Client_ID": f"Client {cid} (C{cid})",
         "Client_Num": int(cid),
@@ -561,10 +531,8 @@ for cid in sorted(df_vis["Partition_ID"].unique()):
         "Raw_A3_ET": float(s_a3["Dice_Enh"].mean()),
         "Raw_A5_ET": float(s_a5["Dice_Enh"].mean()),
     })
-
 df_per_client = pd.DataFrame(per_client_rows)
 df_per_client.to_csv(REV_OUT_DIR / "Q6_per_client_full_breakdown.csv", index=False)
-
 # Summary of Mega-Clients (C1, C18; n_val=178) vs Long-Tail Clients (19 clients in val; n_val=68)
 fairness_summary_rows = []
 for m_name, df_m in [
@@ -581,7 +549,6 @@ for m_name, df_m in [
     tail = df_m[~df_m["Partition_ID"].isin([1, 18])]
     client_means = df_m.groupby("Partition_ID")["Dice_Mean"].mean()
     client_et_means = df_m.groupby("Partition_ID")["Dice_Enh"].mean()
-
     fairness_summary_rows.append({
         "Model_Configuration": m_name,
         "Mega_Clients_C1_C18_Mean_Dice (n=178)": f"{mega['Dice_Mean'].mean():.4f} ± {mega['Dice_Mean'].std():.4f}",
@@ -594,14 +561,11 @@ for m_name, df_m in [
         "10th_Pct_Client_Mean_Dice": f"{np.percentile(client_means, 10):.4f}",
         "Mega_vs_Tail_Gap": f"{abs(mega['Dice_Mean'].mean() - tail['Dice_Mean'].mean()):.4f}",
     })
-
 df_fairness_sum = pd.DataFrame(fairness_summary_rows)
 df_fairness_sum.to_csv(REV_OUT_DIR / "Q6_fairness_mega_vs_longtail_summary.csv", index=False)
 print(df_fairness_sum.to_string(index=False))
-
 # Plot Figure R3: Per-Client Fairness & Mega vs Long-Tail ET / Mean Dice
 fig, axes = plt.subplots(1, 2, figsize=(15, 5.2), dpi=300)
-
 c_labels = [f"C{r['Client_Num']}\n(n={r['Val_Cases']})" for _, r in df_per_client.iterrows()]
 x_c = np.arange(len(c_labels))
 axes[0].plot(x_c, df_per_client["Raw_Vis_ET"], marker="o", linestyle="--", color="#7f7f7f", label="Vision Baseline (λ=0.0)", alpha=0.85)
@@ -613,7 +577,6 @@ axes[0].set_ylabel("Enhancing Tumor (ET) Dice")
 axes[0].set_title("(A) Per-Institution Enhancing Tumor (ET) Dice Across Held-Out Sites")
 axes[0].grid(True, linestyle=":", alpha=0.6)
 axes[0].legend(fontsize=8.5, loc="lower left")
-
 # Panel B: Mega-Clients vs Long-Tail Clients Grouped Comparison on ET Dice and TC Dice
 tier_categories = ["Mega-Clients (C1, C18)\n[71.4% Data, n=178]", "Long-Tail Institutions (19 Sites)\n[28.6% Data, n=68]", "Macro-Averaged\nAcross All Sites"]
 vis_et_tiers = [
@@ -631,17 +594,14 @@ a5_et_tiers = [
     df_a5[~df_a5["Partition_ID"].isin([1, 18])]["Dice_Enh"].mean(),
     df_a5.groupby("Partition_ID")["Dice_Enh"].mean().mean(),
 ]
-
 x_t = np.arange(len(tier_categories))
 w_t = 0.25
 b_v = axes[1].bar(x_t - w_t, vis_et_tiers, w_t, label="Vision Baseline (λ=0.0)", color="#8c8c8c", edgecolor="black")
 b_3 = axes[1].bar(x_t, a3_et_tiers, w_t, label="Frozen Adapter (A3)", color="#e6ab02", edgecolor="black")
 b_5 = axes[1].bar(x_t + w_t, a5_et_tiers, w_t, label="DP-Fed-VLM (A5)", color="#66a61e", edgecolor="black")
-
 for bar in list(b_v) + list(b_3) + list(b_5):
     h = bar.get_height()
     axes[1].annotate(f"{h:.4f}", xy=(bar.get_x() + bar.get_width()/2, h), xytext=(0, 3), textcoords="offset points", ha="center", va="bottom", fontsize=8, fontweight="bold")
-
 axes[1].set_xticks(x_t)
 axes[1].set_xticklabels(tier_categories, fontweight="bold")
 axes[1].set_ylim(0.65, 0.90)
