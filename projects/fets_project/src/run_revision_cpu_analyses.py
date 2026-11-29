@@ -1049,32 +1049,25 @@ for reg_label, sig_v, freeze_flag, mia_vlm, mia_seg in [
         "Raw_Cos_Mean": c_mean,
         "Raw_Top1": t1,
     })
-
 df_priv_audit = pd.DataFrame(privacy_audit_rows)
 df_dp_acc.to_csv(REV_OUT_DIR / "Q7_formal_RDP_accounting_schedule.csv", index=False)
 df_priv_audit.to_csv(REV_OUT_DIR / "Q7_empirical_gradient_inversion_and_MIA_audit.csv", index=False)
-
 print("\n--- Formal RDP Accounting Schedule ---")
 print(df_dp_acc.to_string(index=False))
 print("\n--- Empirical Gradient Inversion & MIA Privacy Audit ---")
 print(df_priv_audit.drop(columns=["Raw_Cos_Mean", "Raw_Top1"]).to_string(index=False))
-
 # Plot Figure R4: Privacy Audit (Gradient Inversion Defense & RDP Trade-off Curve)
 fig, axes = plt.subplots(1, 2, figsize=(13.5, 4.8), dpi=300)
-
 p_labels = ["Standard A2\n(No DP, σ=0)", "DP-FedAvg A5\n(C=1, σ=0.05)", "DP-FedAvg\n(C=1, σ=0.25)", "DP-FedAvg\n(C=1, σ=0.50)", "Frozen A3\n(0-MB Payload)"]
 cos_vals = df_priv_audit["Raw_Cos_Mean"].values
 top1_vals = df_priv_audit["Raw_Top1"].values / 100.0
-
 x_p = np.arange(len(p_labels))
 w_p = 0.35
 b_c = axes[0].bar(x_p - w_p/2, cos_vals, w_p, label="Inverted Embedding Cosine Similarity", color="#d95f02", edgecolor="black")
 b_t = axes[0].bar(x_p + w_p/2, top1_vals, w_p, label="Top-1 Patient Report Re-ID Rate", color="#7570b3", edgecolor="black")
-
 for bar in list(b_c) + list(b_t):
     h = bar.get_height()
     axes[0].annotate(f"{h:.2f}", xy=(bar.get_x() + bar.get_width()/2, max(0.0, h)), xytext=(0, 3), textcoords="offset points", ha="center", va="bottom", fontsize=8, fontweight="bold")
-
 axes[0].set_xticks(x_p)
 axes[0].set_xticklabels(p_labels, fontsize=8.5, fontweight="bold")
 axes[0].set_ylim(-0.08, 1.15)
@@ -1082,12 +1075,10 @@ axes[0].set_ylabel("Attack Success Score (Lower = Better Privacy)")
 axes[0].set_title("(A) Empirical Gradient Inversion Defense on Text Branch")
 axes[0].grid(axis="y", linestyle=":", alpha=0.6)
 axes[0].legend(fontsize=8.5, loc="upper right")
-
 # Panel B: Rényi DP Cumulative Epsilon vs Noise Multiplier Sigma (at delta=1e-5 and delta=1e-3)
 sigmas_x = df_dp_acc["Noise_Multiplier_Sigma"].values
 eps_1e5_y = df_dp_acc["Cumulative_50Rd_Eps (δ=1e-5)"].values
 eps_1e3_y = df_dp_acc["Cumulative_50Rd_Eps (δ=1e-3)"].values
-
 axes[1].plot(sigmas_x, eps_1e5_y, marker="o", linewidth=2.2, color="#e7298a", label="50-Round Cumulative ε (δ = 10⁻⁵)")
 axes[1].plot(sigmas_x, eps_1e3_y, marker="s", linewidth=2.2, linestyle="--", color="#1b9e77", label="50-Round Cumulative ε (δ = 10⁻³)")
 axes[1].set_yscale("log")
@@ -1096,11 +1087,9 @@ axes[1].set_ylabel("Cumulative Privacy Budget ε (Log Scale)")
 axes[1].set_title("(B) Subsampled Rényi DP Accounting Over R = 50 Rounds (q = 6/23)")
 axes[1].grid(True, which="both", linestyle=":", alpha=0.6)
 axes[1].legend(fontsize=8.5, loc="upper right")
-
 plt.tight_layout()
 plt.savefig(REV_FIG_DIR / "Figure_R4_Privacy_Audit_and_DP_Accounting.png", dpi=300)
 plt.close()
-
 print("\n" + "=" * 75)
 print(f" ALL CPU REVISION ANALYSES & FIGURES SAVED TO: {REV_OUT_DIR}")
 print("=" * 75)
