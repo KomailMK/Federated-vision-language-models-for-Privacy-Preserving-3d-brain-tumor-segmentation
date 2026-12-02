@@ -5,7 +5,6 @@ import sys
 import time
 import warnings
 from pathlib import Path
-
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -13,25 +12,20 @@ import torch
 import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import DataLoader
-
 try:
     from scipy.stats import wilcoxon
     HAS_SCIPY = True
 except ImportError:
     HAS_SCIPY = False
-
 SRC_DIR = Path(__file__).resolve().parent
 PROJECT_ROOT = SRC_DIR.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-
 from monai.losses import DiceCELoss
 from monai.networks.nets import SegResNet
-
 from src.dataset import BraTSPreprocDataset
 from src.eval_metrics import dice_score, hausdorff95
 from src.vlm_adapter import VLMAdapter
-
 # ==========================================
 # 1. CONFIGURATION
 # ==========================================
@@ -417,7 +411,6 @@ if baseline_cases_path.exists():
             fontsize=8.5,
             fontweight="bold",
         )
-
     ax.set_ylim(0, 1.0)
     ax.set_ylabel("Unseen Test Set Dice Score", fontweight="bold")
     ax.set_title("Ablation A4: Robustness to Report-Style Heterogeneity", fontweight="bold")
