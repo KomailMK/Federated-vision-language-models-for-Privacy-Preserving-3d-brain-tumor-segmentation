@@ -12,19 +12,19 @@ Addresses Reviewer Comment (Weakness 4, Detailed Comment 2b, & Question 3):
   and 300-DPI figures to experiments/A6/.
 """
 
-import os
+import copy
+import json
+import random
 import sys
 import time
-import copy
-import random
-import json
+import warnings
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
-import torch.nn as nn
+import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import DataLoader
 
@@ -34,15 +34,17 @@ try:
 except ImportError:
     HAS_SCIPY = False
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
+SRC_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = SRC_DIR.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from monai.networks.nets import SegResNet
 from monai.losses import DiceCELoss
+from monai.networks.nets import SegResNet
+
 from src.dataset import BraTSPreprocDataset
-from src.vlm_adapter import VLMAdapter
 from src.eval_metrics import dice_score, hausdorff95
+from src.vlm_adapter import VLMAdapter
 
 print("=" * 65)
 print(" ABLATION A6: Shuffled-Caption & Random-Text Sanity Control (Q3)")
@@ -63,12 +65,13 @@ PROJ_DIM = 512
 CONTROL_MODE = "shuffled"
 SKIP_TRAINING = False  # Set to True to re-generate comparison tables/plots without retraining
 
-SRC_DIR = Path(__file__).resolve().parent
 PREPROC_DIR = PROJECT_ROOT / "data_preproc"
-CLIENTS_CSV = (SRC_DIR / "clients.csv") if (SRC_DIR / "clients.csv").exists() else (PROJECT_ROOT / "clients.csv")
+PREPROC_DIR_STR = str(PREPROC_DIR)
 
 EXP_BASE = PROJECT_ROOT / "experiments"
-if not (EXP_BASE / "train_val_split.json").exists() and (PROJECT_ROOT / "stats_and_outputs" / "experiments" / "train_val_split.json").exists():
+if not (EXP_BASE / "train_val_split.json").exists() and (
+    PROJECT_ROOT / "stats_and_outputs" / "experiments" / "train_val_split.json"
+).exists():
     EXP_BASE = PROJECT_ROOT / "stats_and_outputs" / "experiments"
 
 OUT_DIR = EXP_BASE / "A6"
@@ -82,54 +85,16 @@ VISION_BASELINE_DIR = EXP_BASE / "run_lambda_0.0_ep_2"
 MATCHED_VLM_DIR = EXP_BASE / f"run_lambda_{VLM_LAMBDA}_ep_{LOCAL_EPOCHS}"
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+USE_CUDA = DEVICE == "cuda"
 SEED = 42
 torch.manual_seed(SEED)
 random.seed(SEED)
 np.random.seed(SEED)
-print(f"[Config] Device: {DEVICE.upper()} | Mode: {CONTROL_MODE} | Rounds: {ROUNDS} | Lambda: {VLM_LAMBDA} | Epochs: {LOCAL_EPOCHS}")
+print(
+    f"[Config] Device: {DEVICE.upper()} | Mode: {CONTROL_MODE} | "
+    f"Rounds: {ROUNDS} | Lambda: {VLM_LAMBDA} | Epochs: {LOCAL_EPOCHS}"
+)
 
-# ==========================================
-# 2. CONSTRUCT SHUFFLED / RANDOM EMBEDDINGS
-# ==========================================
-TEXT_EMB_FILE = None
-for candidate in [
-    SRC_DIR / "text_embeddings.json",
-    PROJECT_ROOT / "text_embeddings.json",
-    PREPROC_DIR / "text_embeddings.json",
-]:
-    if candidate.exists() and candidate.stat().st_size > 2:
-        TEXT_EMB_FILE = candidate
-        break
-
-if TEXT_EMB_FILE is None:
-    raise FileNotFoundError("Could not find text_embeddings.json.")
-
-with open(TEXT_EMB_FILE, "r", encoding="utf-8") as f:
-    raw_text_emb = json.load(f)
-
-all_keys = sorted(list(raw_text_emb.keys()))
-rng_shuf = np.random.default_rng(SEED + 999)
-
-control_emb_dict = {}
-if CONTROL_MODE == "shuffled":
-    # Construct a strict derangement (no subject keeps its own caption embedding)
-    perm_indices = np.arange(len(all_keys))
-    while True:
-        rng_shuf.shuffle(perm_indices)
-        if not np.any(perm_indices == np.arange(len(all_keys))):
-            break
-    for orig_idx, shuf_idx in enumerate(perm_indices):
-        control_emb_dict[all_keys[orig_idx]] = raw_text_emb[all_keys[shuf_idx]]
-    print(f"[Success] Constructed strict derangement of {len(all_keys)} patient CLIP embeddings (0% self-match).")
-else:
-    for k in all_keys:
-        v = rng_shuf.standard_normal(PROJ_DIM).astype(np.float32)
-        v = v / (np.linalg.norm(v) + 1e-12)
-        control_emb_dict[k] = v.tolist()
-    print(f"[Success] Constructed {len(all_keys)} random Gaussian unit vectors on S^{PROJ_DIM - 1}.")
-
-with open(OUT_DIR / f"A6_{CONTROL_MODE}_embeddings.json", "w", encoding="utf-8") as f:
-    json.dump(control_emb_dict, f)
 
 class SafeEmbDict(dict):
     def __init__(self, initial_data=None, dim=512):
@@ -138,8 +103,11 @@ class SafeEmbDict(dict):
         if isinstance(initial_data, dict):
             for k, v in initial_data.items():
                 vec = v.get("embedding", v.get("text_emb", v)) if isinstance(v, dict) else v
-                self[str(k).strip()] = vec
-                self[Path(str(k).strip()).stem.replace(".nii", "")] = vec
+                k_str = str(k).strip()
+                self[k_str] = vec
+                clean_k = Path(k_str).stem.replace(".nii", "")
+                if clean_k != k_str:
+                    self[clean_k] = vec
 
     def __getitem__(self, key):
         k_str = str(key).strip()
@@ -150,111 +118,97 @@ class SafeEmbDict(dict):
             return super().__getitem__(clean_key)
         return self.default_vec
 
-text_emb_map = SafeEmbDict(control_emb_dict, dim=PROJ_DIM)
-
-# ==========================================
-# 3. LOAD SHARED 80/20 SPLIT
-# ==========================================
-split_file = EXP_BASE / "train_val_split.json"
-with open(split_file, "r") as f:
-    saved_split = json.load(f)
-
-mapping = saved_split["train_mapping"]
-val_cases_full = saved_split["val_cases_full"]
-val_cases_fast = saved_split["val_cases_fast"]
-case_to_client = saved_split["case_to_client"]
-
-val_ds_fast = BraTSPreprocDataset(val_cases_fast, str(PREPROC_DIR), text_emb_map)
-val_loader_fast = DataLoader(val_ds_fast, batch_size=1, shuffle=False, num_workers=0)
-val_ds_full = BraTSPreprocDataset(val_cases_full, str(PREPROC_DIR), text_emb_map)
-val_loader_full = DataLoader(val_ds_full, batch_size=1, shuffle=False, num_workers=0)
-
-# ==========================================
-# 4. INITIALIZE SegResNet & VLM ADAPTER
-# ==========================================
-global_model = SegResNet(
-    spatial_dims=3, init_filters=16, in_channels=4, out_channels=4, dropout_prob=0.2,
-    blocks_down=(1, 2, 2, 4), blocks_up=(1, 1, 1),
-).to(DEVICE)
-
-adapter = VLMAdapter(in_channels=128, proj_dim=PROJ_DIM).to(DEVICE)
-criterion_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
 
 def forward_segresnet_with_bottleneck(model, x):
     bottleneck, down_x = model.encode(x)
     down_x.reverse()
     return model.decode(bottleneck, down_x), bottleneck
 
+
 def format_target_mask(y):
     y = y.long()
     y[y == 4] = 3
-    y = torch.clamp(y, min=0, max=3)
+    y.clamp_(min=0, max=3)
     if y.ndim == 4:
         y = y.unsqueeze(1)
     return y
 
-# ==========================================
-# 5. LOCAL CLIENT TRAINING (SHUFFLED CAPTIONS)
-# ==========================================
-def client_update(model, adapter_local, client_cases, local_epochs=2):
+
+def clone_state_dict_cpu(module):
+    return {k: v.detach().to("cpu", copy=True) for k, v in module.state_dict().items()}
+
+
+def fedavg_aggregate(state_dicts, weights):
+    total_samples = float(sum(weights))
+    scales = [w / total_samples for w in weights]
+    agg_state = {}
+    for k, v0 in state_dicts[0].items():
+        if v0.is_floating_point():
+            acc = v0 * scales[0]
+            for state, scale in zip(state_dicts[1:], scales[1:]):
+                acc.add_(state[k], alpha=scale)
+            agg_state[k] = acc
+        else:
+            agg_state[k] = v0.clone()
+    return agg_state
+
+
+def client_update(model, adapter_local, client_cases, criterion_seg, text_emb_map, local_epochs=2):
     model.train()
     adapter_local.train()
     optimizer = optim.AdamW(
-        list(model.parameters()) + list(adapter_local.parameters()),
-        lr=LR, weight_decay=1e-5
+        (*model.parameters(), *adapter_local.parameters()),
+        lr=LR,
+        weight_decay=1e-5,
     )
-    scaler = torch.amp.GradScaler("cuda", init_scale=8192.0)
+    scaler = torch.amp.GradScaler("cuda", init_scale=8192.0, enabled=USE_CUDA)
 
-    ds = BraTSPreprocDataset(client_cases, str(PREPROC_DIR), text_emb_map)
-    loader = DataLoader(ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=0)
+    ds = BraTSPreprocDataset(client_cases, PREPROC_DIR_STR, text_emb_map)
+    loader = DataLoader(ds, batch_size=BATCH_SIZE, shuffle=True, num_workers=0, pin_memory=USE_CUDA)
 
     for _ in range(local_epochs):
         for batch in loader:
-            x = batch["image"].to(DEVICE).float()
-            y = format_target_mask(batch["seg"].to(DEVICE))
+            x = batch["image"].to(DEVICE, non_blocking=USE_CUDA).float()
+            y = format_target_mask(batch["seg"].to(DEVICE, non_blocking=USE_CUDA))
             optimizer.zero_grad(set_to_none=True)
 
-            with torch.amp.autocast("cuda"):
+            with torch.amp.autocast("cuda", enabled=USE_CUDA):
                 logits, bottleneck = forward_segresnet_with_bottleneck(model, x)
                 seg_loss = criterion_seg(logits, y)
-                vlm_loss = 0.0
-                if bottleneck is not None and "text_emb" in batch:
-                    img_vec = nn.functional.normalize(adapter_local(bottleneck).float(), dim=1)
-                    text_vec = nn.functional.normalize(batch["text_emb"].to(DEVICE).float(), dim=1)
+                if VLM_LAMBDA > 0.0 and bottleneck is not None and "text_emb" in batch:
+                    img_vec = F.normalize(adapter_local(bottleneck).float(), dim=1)
+                    text_vec = F.normalize(batch["text_emb"].to(DEVICE, non_blocking=USE_CUDA).float(), dim=1)
                     vlm_loss = 1.0 - (img_vec * text_vec).sum(dim=1).mean()
-                loss = seg_loss + VLM_LAMBDA * vlm_loss
+                    loss = seg_loss + VLM_LAMBDA * vlm_loss
+                else:
+                    loss = seg_loss
 
             scaler.scale(loss).backward()
             scaler.step(optimizer)
             scaler.update()
 
+    model_weights = clone_state_dict_cpu(model)
+    adapter_weights = clone_state_dict_cpu(adapter_local)
     del optimizer, scaler, loss, seg_loss, logits, bottleneck
-    torch.cuda.empty_cache()
+    if USE_CUDA:
+        torch.cuda.empty_cache()
 
-    return (
-        {k: v.detach().cpu().clone() for k, v in model.state_dict().items()},
-        {k: v.detach().cpu().clone() for k, v in adapter_local.state_dict().items()},
-        len(client_cases),
-    )
+    return model_weights, adapter_weights, len(client_cases)
 
-# ==========================================
-# 6. EVALUATION FUNCTION
-# ==========================================
-@torch.no_grad()
+
+@torch.inference_mode()
 def evaluate_global(model, loader, compute_hd95=False, case_list=None):
     model.eval()
     dices = {"whole": [], "core": [], "enh": []}
     hd95s = {"whole": [], "core": [], "enh": []}
     per_case_records = []
 
-    import warnings
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         for idx, batch in enumerate(loader):
-            x = batch["image"].to(DEVICE).float()
-            y = batch["seg"].to(DEVICE).long()
-            pred = model(x).argmax(dim=1).cpu().numpy()[0]
-            gt = y.cpu().numpy()[0]
+            x = batch["image"].to(DEVICE, non_blocking=USE_CUDA).float()
+            pred = model(x).argmax(dim=1).to(torch.uint8).cpu().numpy()[0]
+            gt = batch["seg"].numpy()[0]
             pred[pred == 3] = 4
 
             d_w = dice_score(pred, gt, class_id=1)
@@ -264,14 +218,6 @@ def evaluate_global(model, loader, compute_hd95=False, case_list=None):
             dices["core"].append(d_c)
             dices["enh"].append(d_e)
 
-            record = {
-                "Subject_ID": case_list[idx] if case_list else f"case_{idx}",
-                "Dice_Whole": round(d_w, 4),
-                "Dice_Core": round(d_c, 4),
-                "Dice_Enh": round(d_e, 4),
-                "Dice_Mean": round(float(np.mean([d_w, d_c, d_e])), 4),
-            }
-
             if compute_hd95:
                 h_w = hausdorff95(pred, gt, class_id=1)
                 h_c = hausdorff95(pred, gt, class_id=2)
@@ -279,13 +225,16 @@ def evaluate_global(model, loader, compute_hd95=False, case_list=None):
                 hd95s["whole"].append(h_w)
                 hd95s["core"].append(h_c)
                 hd95s["enh"].append(h_e)
-                record.update({
+                per_case_records.append({
+                    "Subject_ID": case_list[idx] if case_list else f"case_{idx}",
+                    "Dice_Whole": round(d_w, 4),
+                    "Dice_Core": round(d_c, 4),
+                    "Dice_Enh": round(d_e, 4),
+                    "Dice_Mean": round(float((d_w + d_c + d_e) / 3.0), 4),
                     "HD95_Whole": round(h_w, 2),
                     "HD95_Core": round(h_c, 2),
                     "HD95_Enh": round(h_e, 2),
                 })
-
-            per_case_records.append(record)
 
     summary = {k: (float(np.mean(v)), float(np.std(v))) for k, v in dices.items()}
     if compute_hd95:
@@ -293,14 +242,96 @@ def evaluate_global(model, loader, compute_hd95=False, case_list=None):
         return summary, hd_summary, per_case_records
     return summary
 
-# ==========================================
-# 7. FEDERATED TRAINING LOOP
-# ==========================================
-logs = []
-client_ids = list(mapping.keys())
-best_mean_dice = -1.0
 
+# ==========================================
+# 2-7. TRAINING & FULL EVALUATION (SKIPPED WHEN SKIP_TRAINING=True)
+# ==========================================
 if not SKIP_TRAINING:
+    TEXT_EMB_FILE = next(
+        (
+            candidate
+            for candidate in (
+                SRC_DIR / "text_embeddings.json",
+                PROJECT_ROOT / "text_embeddings.json",
+                PREPROC_DIR / "text_embeddings.json",
+            )
+            if candidate.exists() and candidate.stat().st_size > 2
+        ),
+        None,
+    )
+    if TEXT_EMB_FILE is None:
+        raise FileNotFoundError("Could not find text_embeddings.json.")
+
+    with open(TEXT_EMB_FILE, "r", encoding="utf-8") as f:
+        raw_text_emb = json.load(f)
+
+    all_keys = sorted(raw_text_emb.keys())
+    rng_shuf = np.random.default_rng(SEED + 999)
+
+    control_emb_dict = {}
+    if CONTROL_MODE == "shuffled":
+        # Construct a strict derangement (no subject keeps its own caption embedding)
+        orig_indices = np.arange(len(all_keys))
+        perm_indices = orig_indices.copy()
+        while True:
+            rng_shuf.shuffle(perm_indices)
+            if not np.any(perm_indices == orig_indices):
+                break
+        control_emb_dict = {
+            all_keys[orig_idx]: raw_text_emb[all_keys[shuf_idx]]
+            for orig_idx, shuf_idx in enumerate(perm_indices)
+        }
+        print(f"[Success] Constructed strict derangement of {len(all_keys)} patient CLIP embeddings (0% self-match).")
+    else:
+        for k in all_keys:
+            v = rng_shuf.standard_normal(PROJ_DIM).astype(np.float32)
+            v /= np.linalg.norm(v) + 1e-12
+            control_emb_dict[k] = v.tolist()
+        print(f"[Success] Constructed {len(all_keys)} random Gaussian unit vectors on S^{PROJ_DIM - 1}.")
+
+    with open(OUT_DIR / f"A6_{CONTROL_MODE}_embeddings.json", "w", encoding="utf-8") as f:
+        json.dump(control_emb_dict, f)
+
+    text_emb_map = SafeEmbDict(control_emb_dict, dim=PROJ_DIM)
+
+    # Load shared 80/20 split
+    split_file = EXP_BASE / "train_val_split.json"
+    with open(split_file, "r", encoding="utf-8") as f:
+        saved_split = json.load(f)
+
+    mapping = saved_split["train_mapping"]
+    val_cases_full = saved_split["val_cases_full"]
+    val_cases_fast = saved_split["val_cases_fast"]
+    case_to_client = saved_split["case_to_client"]
+
+    val_ds_fast = BraTSPreprocDataset(val_cases_fast, PREPROC_DIR_STR, text_emb_map)
+    val_loader_fast = DataLoader(val_ds_fast, batch_size=1, shuffle=False, num_workers=0, pin_memory=USE_CUDA)
+    val_ds_full = BraTSPreprocDataset(val_cases_full, PREPROC_DIR_STR, text_emb_map)
+    val_loader_full = DataLoader(val_ds_full, batch_size=1, shuffle=False, num_workers=0, pin_memory=USE_CUDA)
+
+    # Initialize SegResNet & VLM Adapter
+    global_model = SegResNet(
+        spatial_dims=3,
+        init_filters=16,
+        in_channels=4,
+        out_channels=4,
+        dropout_prob=0.2,
+        blocks_down=(1, 2, 2, 4),
+        blocks_up=(1, 1, 1),
+    ).to(DEVICE)
+    adapter = VLMAdapter(in_channels=128, proj_dim=PROJ_DIM).to(DEVICE)
+    criterion_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
+
+    # Allocate reusable local workspaces once (avoids 300 GPU deepcopies & keeps RNG identical)
+    local_model = copy.deepcopy(global_model)
+    local_adapter = copy.deepcopy(adapter)
+    global_state = clone_state_dict_cpu(global_model)
+    global_adapter_state = clone_state_dict_cpu(adapter)
+
+    logs = []
+    client_ids = list(mapping.keys())
+    best_mean_dice = -1.0
+
     print(f"\n[A6] Starting 50-Round Federated Training with {CONTROL_MODE.upper()} Captions...")
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
@@ -308,60 +339,55 @@ if not SKIP_TRAINING:
         start = time.time()
 
         for cid in selected:
+            local_model.load_state_dict(global_state)
+            local_adapter.load_state_dict(global_adapter_state)
             w_model, w_adapter, n_samples = client_update(
-                copy.deepcopy(global_model), copy.deepcopy(adapter), mapping[cid], local_epochs=LOCAL_EPOCHS
+                local_model, local_adapter, mapping[cid], criterion_seg, text_emb_map, local_epochs=LOCAL_EPOCHS
             )
             local_states.append(w_model)
             local_adapters.append(w_adapter)
             client_weights.append(n_samples)
 
-        total_samples = sum(client_weights)
-        new_state = copy.deepcopy(local_states[0])
-        for k in new_state.keys():
-            if new_state[k].is_floating_point():
-                new_state[k] = local_states[0][k] * (client_weights[0] / total_samples)
-                for i in range(1, len(local_states)):
-                    new_state[k] += local_states[i][k] * (client_weights[i] / total_samples)
-        global_model.load_state_dict(new_state)
-
-        new_adapter = copy.deepcopy(local_adapters[0])
-        for k in new_adapter.keys():
-            if new_adapter[k].is_floating_point():
-                new_adapter[k] = local_adapters[0][k] * (client_weights[0] / total_samples)
-                for i in range(1, len(local_adapters)):
-                    new_adapter[k] += local_adapters[i][k] * (client_weights[i] / total_samples)
-        adapter.load_state_dict(new_adapter)
+        global_state = fedavg_aggregate(local_states, client_weights)
+        global_adapter_state = fedavg_aggregate(local_adapters, client_weights)
+        global_model.load_state_dict(global_state)
+        adapter.load_state_dict(global_adapter_state)
 
         val_summary = evaluate_global(global_model, val_loader_fast, compute_hd95=False)
-        current_mean_dice = float(np.mean([val_summary["whole"][0], val_summary["core"][0], val_summary["enh"][0]]))
+        current_mean_dice = float((val_summary["whole"][0] + val_summary["core"][0] + val_summary["enh"][0]) / 3.0)
 
-        torch.save(global_model.state_dict(), MODELS_DIR / f"global_round_{rnd}.pth")
+        torch.save(global_state, MODELS_DIR / f"global_round_{rnd}.pth")
         if current_mean_dice > best_mean_dice:
             best_mean_dice = current_mean_dice
-            torch.save(global_model.state_dict(), MODELS_DIR / "best_global_model.pth")
-            torch.save(adapter.state_dict(), MODELS_DIR / "best_adapter.pth")
+            torch.save(global_state, MODELS_DIR / "best_global_model.pth")
+            torch.save(global_adapter_state, MODELS_DIR / "best_adapter.pth")
 
         elapsed = time.time() - start
-        log = {
+        logs.append({
             "round": rnd,
             "selected": [str(c) for c in selected],
             "val": val_summary,
             "mean_dice": round(current_mean_dice, 4),
             "best_mean_dice": round(best_mean_dice, 4),
             "time_s": round(elapsed, 2),
-        }
-        logs.append(log)
-        print(f"[A6 Shuffled] Round {rnd:02d}/{ROUNDS} | Mean Dice: {current_mean_dice:.4f} (Best: {best_mean_dice:.4f}) | Time: {elapsed:.1f}s")
+        })
+        print(
+            f"[A6 Shuffled] Round {rnd:02d}/{ROUNDS} | Mean Dice: {current_mean_dice:.4f} "
+            f"(Best: {best_mean_dice:.4f}) | Time: {elapsed:.1f}s"
+        )
 
-        with open(OUT_DIR / "train_logs_shuffled.json", "w") as f:
+        with open(OUT_DIR / "train_logs_shuffled.json", "w", encoding="utf-8") as f:
             json.dump(logs, f, indent=2)
 
-# ==========================================
-# 8. FINAL FULL EVALUATION & 3-WAY COMPARISON (VISION BASELINE vs SHUFFLED vs MATCHED VLM)
-# ==========================================
-if not SKIP_TRAINING:
+    del local_model, local_adapter
+    if USE_CUDA:
+        torch.cuda.empty_cache()
+
     print("\n[A6] Running Final Evaluation on all 246 unseen held-out cases...")
-    global_model.load_state_dict(torch.load(MODELS_DIR / "best_global_model.pth", map_location=DEVICE))
+    best_weights = torch.load(MODELS_DIR / "best_global_model.pth", map_location="cpu", weights_only=True)
+    global_model.load_state_dict(best_weights)
+    del best_weights
+
     final_dice, final_hd95, per_case_list = evaluate_global(
         global_model, val_loader_full, compute_hd95=True, case_list=val_cases_full
     )
@@ -377,7 +403,7 @@ if not SKIP_TRAINING:
             "Dice_Mean_SD": f"{final_dice[reg][0]:.4f} ± {final_dice[reg][1]:.4f}",
             "HD95_Mean_SD": f"{final_hd95[f'hd95_{reg}'][0]:.2f} ± {final_hd95[f'hd95_{reg}'][1]:.2f}",
         }
-        for reg in ["whole", "core", "enh"]
+        for reg in ("whole", "core", "enh")
     ])
     shuf_summary_df.to_csv(OUT_DIR / "final_paper_summary_shuffled.csv", index=False)
 else:
@@ -385,46 +411,65 @@ else:
     shuf_case_df["Partition_ID"] = shuf_case_df["Partition_ID"].astype(str)
     shuf_case_df["Subject_ID"] = shuf_case_df["Subject_ID"].astype(str)
 
+
+# ==========================================
+# 8. 3-WAY COMPARISON (VISION BASELINE vs SHUFFLED vs MATCHED VLM)
+# ==========================================
 matched_cases_path = MATCHED_VLM_DIR / "final_per_case_metrics.csv"
 vision_cases_path = VISION_BASELINE_DIR / "final_per_case_metrics.csv"
 
 if matched_cases_path.exists() and vision_cases_path.exists():
     matched_df = pd.read_csv(matched_cases_path)
     vision_df = pd.read_csv(vision_cases_path)
-    for d in [matched_df, vision_df, shuf_case_df]:
+    for d in (matched_df, vision_df, shuf_case_df):
         d["Partition_ID"] = d["Partition_ID"].astype(str)
         d["Subject_ID"] = d["Subject_ID"].astype(str)
 
-    merged = vision_df.merge(shuf_case_df, on=["Subject_ID", "Partition_ID"], suffixes=("_VisBase", "_Shuffled"))
-    merged = merged.merge(matched_df, on=["Subject_ID", "Partition_ID"])
-    merged.rename(columns={
-        "Dice_Whole": "Dice_Whole_Matched", "Dice_Core": "Dice_Core_Matched",
-        "Dice_Enh": "Dice_Enh_Matched", "Dice_Mean": "Dice_Mean_Matched",
-        "HD95_Whole": "HD95_Whole_Matched", "HD95_Core": "HD95_Core_Matched", "HD95_Enh": "HD95_Enh_Matched",
-    }, inplace=True)
-    merged["Dice_Enh_Diff (Matched - Shuffled)"] = (merged["Dice_Enh_Matched"] - merged["Dice_Enh_Shuffled"]).round(4)
+    merged = (
+        vision_df
+        .merge(shuf_case_df, on=["Subject_ID", "Partition_ID"], suffixes=("_VisBase", "_Shuffled"))
+        .merge(matched_df, on=["Subject_ID", "Partition_ID"])
+        .rename(columns={
+            "Dice_Whole": "Dice_Whole_Matched",
+            "Dice_Core": "Dice_Core_Matched",
+            "Dice_Enh": "Dice_Enh_Matched",
+            "Dice_Mean": "Dice_Mean_Matched",
+            "HD95_Whole": "HD95_Whole_Matched",
+            "HD95_Core": "HD95_Core_Matched",
+            "HD95_Enh": "HD95_Enh_Matched",
+        })
+    )
+    merged["Dice_Enh_Diff (Matched - Shuffled)"] = (
+        merged["Dice_Enh_Matched"] - merged["Dice_Enh_Shuffled"]
+    ).round(4)
     merged.to_csv(OUT_DIR / "A6_paired_per_case_comparison.csv", index=False)
 
     comp_rows = []
-    for label, d_col, h_col in [
-        ("Whole", "Dice_Whole", "HD95_Whole"),
-        ("Core", "Dice_Core", "HD95_Core"),
-        ("Enh", "Dice_Enh", "HD95_Enh"),
-        ("Mean", "Dice_Mean", None),
-    ]:
+    v_means, s_means, m_means = [], [], []
+    for label, d_col in (
+        ("Whole", "Dice_Whole"),
+        ("Core", "Dice_Core"),
+        ("Enh", "Dice_Enh"),
+        ("Mean", "Dice_Mean"),
+    ):
         v_d = merged[f"{d_col}_VisBase"]
         s_d = merged[f"{d_col}_Shuffled"]
         m_d = merged[f"{d_col}_Matched"]
+
+        vm, sm, mm = float(v_d.mean()), float(s_d.mean()), float(m_d.mean())
+        v_means.append(vm)
+        s_means.append(sm)
+        m_means.append(mm)
 
         p_match_vs_shuf = f"{wilcoxon(m_d, s_d)[1]:.4f}" if HAS_SCIPY else "N/A"
         p_shuf_vs_vis = f"{wilcoxon(s_d, v_d)[1]:.4f}" if HAS_SCIPY else "N/A"
 
         comp_rows.append({
             "Region": label,
-            "Vision_Baseline_Dice (λ=0.0)": f"{v_d.mean():.4f} ± {v_d.std():.4f}",
-            "Shuffled_Captions_Dice (A6)": f"{s_d.mean():.4f} ± {s_d.std():.4f}",
-            "Matched_Captions_Dice (A2)": f"{m_d.mean():.4f} ± {m_d.std():.4f}",
-            "Delta (Matched - Shuffled)": f"{m_d.mean() - s_d.mean():+.4f}",
+            "Vision_Baseline_Dice (λ=0.0)": f"{vm:.4f} ± {v_d.std():.4f}",
+            "Shuffled_Captions_Dice (A6)": f"{sm:.4f} ± {s_d.std():.4f}",
+            "Matched_Captions_Dice (A2)": f"{mm:.4f} ± {m_d.std():.4f}",
+            "Delta (Matched - Shuffled)": f"{mm - sm:+.4f}",
             "Wilcoxon_p (Matched vs Shuffled)": p_match_vs_shuf,
             "Wilcoxon_p (Shuffled vs VisBase)": p_shuf_vs_vis,
         })
@@ -436,10 +481,6 @@ if matched_cases_path.exists() and vision_cases_path.exists():
 
     # Plot Grouped Bar Chart
     labels = ["Whole Tumor", "Tumor Core", "Enhancing", "Mean Dice"]
-    v_means = [merged["Dice_Whole_VisBase"].mean(), merged["Dice_Core_VisBase"].mean(), merged["Dice_Enh_VisBase"].mean(), merged["Dice_Mean_VisBase"].mean()]
-    s_means = [merged["Dice_Whole_Shuffled"].mean(), merged["Dice_Core_Shuffled"].mean(), merged["Dice_Enh_Shuffled"].mean(), merged["Dice_Mean_Shuffled"].mean()]
-    m_means = [merged["Dice_Whole_Matched"].mean(), merged["Dice_Core_Matched"].mean(), merged["Dice_Enh_Matched"].mean(), merged["Dice_Mean_Matched"].mean()]
-
     x_pos = np.arange(len(labels))
     width = 0.26
     fig, ax = plt.subplots(figsize=(9, 5), dpi=300)
@@ -447,10 +488,18 @@ if matched_cases_path.exists() and vision_cases_path.exists():
     b2 = ax.bar(x_pos, s_means, width, label="Shuffled Captions Control (A6)", color="#d95f02", edgecolor="black")
     b3 = ax.bar(x_pos + width, m_means, width, label="Matched Captions Fed-VLM (A2)", color="#2b5c8f", edgecolor="black")
 
-    for bar in list(b1) + list(b2) + list(b3):
+    for bar in (*b1, *b2, *b3):
         h = bar.get_height()
-        ax.annotate(f"{h:.4f}", xy=(bar.get_x() + bar.get_width() / 2, h), xytext=(0, 3),
-                    textcoords="offset points", ha="center", va="bottom", fontsize=7.8, fontweight="bold")
+        ax.annotate(
+            f"{h:.4f}",
+            xy=(bar.get_x() + bar.get_width() / 2, h),
+            xytext=(0, 3),
+            textcoords="offset points",
+            ha="center",
+            va="bottom",
+            fontsize=7.8,
+            fontweight="bold",
+        )
 
     ax.set_ylim(0, 1.02)
     ax.set_ylabel("Unseen Test Set Dice Score", fontweight="bold")
