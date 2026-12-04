@@ -73,6 +73,10 @@ def main():
 
     crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
     client_ids = list(env["mapping"].keys())
+    client_datasets = {
+        cid: BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"])
+        for cid in client_ids
+    }
     best_mean_dice = -1.0
     logs = []
 
@@ -87,12 +91,12 @@ def main():
             m_loc.train()
             opt = optim.AdamW(m_loc.parameters(), lr=LR, weight_decay=1e-5)
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
-            loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
+            loader = DataLoader(client_datasets[cid], batch_size=1, shuffle=True, pin_memory=use_amp)
 
             for _ in range(LOCAL_EPOCHS):
                 for batch in loader:
-                    x = batch["image"].to(device).float()
-                    y = format_target_mask(batch["seg"].to(device))
+                    x = batch["image"].to(device, dtype=torch.float32, non_blocking=use_amp)
+                    y = format_target_mask(batch["seg"].to(device, non_blocking=use_amp))
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", enabled=use_amp):
                         logits = m_loc(x)
