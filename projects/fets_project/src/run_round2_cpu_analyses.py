@@ -1,19 +1,3 @@
-"""
-Round-2 CPU Analyses & Plot Reconciliations for "Fed-VLM Research Paper Comments.pdf" (Dec 1, 2026):
-1. Q9: Reconciles Figures 5-9 convergence scales (D_{val,fast}, N=38 site-balanced subset) vs. tabled
-   full held-out metrics (D_{val,full}, N=246 stratified cohort), generating numeric trajectory CSVs
-   and 4 dual-annotated 300-DPI figures.
-2. Q1 & Q2: Computes exact Poisson-subsampled Gaussian Rényi DP (RDP) accounting (both Local-DP and
-   Central-DP / DP-SimAgg under SecAgg) + empirical adapter update L2 norms across 50 rounds +
-   2D (sigma_dp, C) sensitivity sweep + 38-patient Gradient Inversion, PHI Volumetric Linkage MAE,
-   and Membership Inference Attack (MIA) ROC-AUC on both adapter and 3D SegResNet backbone.
-3. Q5 & DC-1d: Computes analytical Marchenko-Pastur singular value bounds and a 100-seed Monte Carlo
-   evaluation of frozen Kaiming-random vs. QR semi-orthogonal vs. Spectral-PEFT initializations.
-4. W3: Cross-modal Representational Similarity Analysis (RSA) on real 3D MRI bottleneck features
-   comparing Vision-Only FL vs. Fed-VLM against ground-truth 3D tumor morphology and CLIP space.
-5. Q7: Expanded 21-hospital per-client Mean ± SD breakdown across WT, TC, ET, and Mean Dice.
-"""
-
 import copy
 import json
 import math
