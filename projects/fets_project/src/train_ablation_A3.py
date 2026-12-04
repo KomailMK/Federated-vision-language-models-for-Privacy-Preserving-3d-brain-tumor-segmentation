@@ -1,9 +1,3 @@
-"""
-Ablation A3: VLM Adapter Frozen vs. Trainable (at optimal VLM_LAMBDA = 0.1, LOCAL_EPOCHS = 2)
-- Runs the Frozen Adapter federated training (50 rounds, SEED=42).
-- Automatically loads the completed Trainable Adapter baseline from experiments/run_lambda_0.1_ep_2.
-- Saves all Frozen outputs + side-by-side Trainable vs. Frozen comparison CSVs and 300 DPI plots into experiments/A3/.
-"""
 import os
 import sys
 import time
