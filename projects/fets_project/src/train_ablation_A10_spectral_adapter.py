@@ -1,15 +1,3 @@
-"""
-Ablation A10: Trainable Spectral Adapter PEFT Baseline (W = U diag(s) V^T)
-Addresses Round-2 Reviewer Question 8, Weakness 4, & Related Work (Spectral Adapter / LoRA):
-- Tests whether spectral/orthogonal Parameter-Efficient Fine-Tuning (PEFT) can mitigate
-  adapter rank collapse WITHOUT freezing the entire projection!
-- Freezes QR semi-orthogonal singular vector bases (U_1, V_1, U_2, V_2) as non-trainable buffers
-  and learns ONLY positive singular value spectra s_1 in R^128, s_2 in R^512 (parameterized via
-  softplus around 1.0 so sigma_min > 0 is guaranteed!) plus biases b_1, b_2.
-- Transmits only 1,664 floats (6.5 KB/direction vs. 1.31 MB in full adapter — 99.5% bandwidth reduction!).
-- Also supports `--lora` flag for rank-8 LoRA adapter comparison. Saves to experiments/A10/.
-"""
-
 import copy
 import json
 import random
