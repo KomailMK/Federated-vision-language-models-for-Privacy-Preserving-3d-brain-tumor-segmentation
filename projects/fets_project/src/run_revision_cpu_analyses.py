@@ -1,12 +1,3 @@
-# src/run_revision_cpu_analyses.py
-"""
-Comprehensive CPU Empirical Analyses for Manuscript Revision (Addressing Reviewer Comments & Questions Q1-Q10).
-Computes verified statistics, tables, and 300-DPI figures directly from the existing:
-- 1,251 CLIP embeddings & synthesized captions (captions.json, text_embeddings.json, styled_text_embeddings_A4.json)
-- Saved PyTorch checkpoints (.pth) across Baseline, A2 (Trainable), A3 (Frozen), A4 (Styled), and A5 (DP-FedAvg)
-- Per-case evaluation CSVs (N = 246 unseen validation cases across 23 FeTS institutions)
-"""
-
 import json
 import math
 import random
