@@ -1,4 +1,3 @@
-# src/train_ablation_A12_dpsimagg_adpfl_baseline.py
 """
 Ablation A12: Whole-Model Central/Adaptive DP-FL Baseline (DP-SimAgg / ADP-FL)
 Addresses Round-2 Reviewer Question 3, Weakness 1/4, & Related Work (DP-SimAgg / ADP-FL):
@@ -106,9 +105,15 @@ def main():
 
     global_model = make_segresnet(device)
     adapter = VLMAdapter(in_channels=128, proj_dim=512).to(device)
+    m_loc = copy.deepcopy(global_model)
+    a_loc = copy.deepcopy(adapter)
     crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
 
     client_ids = list(env["mapping"].keys())
+    client_datasets = {
+        cid: BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"])
+        for cid in client_ids
+    }
     clip_c_backbone = INIT_CLIP_C
     clip_c_adapter = INIT_CLIP_C
     best_mean_dice = -1.0
@@ -117,38 +122,41 @@ def main():
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
         local_models, local_adaps, sample_counts = [], [], []
+        global_sd = global_model.state_dict()
+        adapter_sd = adapter.state_dict()
         t0 = time.time()
 
         for cid in selected:
-            m_loc = copy.deepcopy(global_model); m_loc.train()
-            a_loc = copy.deepcopy(adapter); a_loc.train()
+            m_loc.load_state_dict(global_sd)
+            a_loc.load_state_dict(adapter_sd)
+            m_loc.train()
+            a_loc.train()
             opt = optim.AdamW(list(m_loc.parameters()) + list(a_loc.parameters()), lr=LR, weight_decay=1e-5)
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
-            loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
+            loader = DataLoader(client_datasets[cid], batch_size=1, shuffle=True, pin_memory=use_amp)
 
             for _ in range(LOCAL_EPOCHS):
                 for batch in loader:
-                    x = batch["image"].to(device).float()
-                    y = format_target_mask(batch["seg"].to(device))
-                    t_vec = F.normalize(batch["text_emb"].to(device).float(), dim=1)
+                    x = batch["image"].to(device, dtype=torch.float32, non_blocking=use_amp)
+                    y = format_target_mask(batch["seg"].to(device, non_blocking=use_amp))
+                    t_vec = batch["text_emb"].to(device, dtype=torch.float32, non_blocking=use_amp)
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", enabled=use_amp):
                         logits, bottleneck = forward_segresnet_with_bottleneck(m_loc, x)
                         seg_loss = crit_seg(logits, y)
-                        v_img = F.normalize(a_loc(bottleneck).float(), dim=1)
-                        loss = seg_loss + VLM_LAMBDA * (1.0 - (v_img * t_vec).sum(dim=1).mean())
+                        v_img = a_loc(bottleneck).float()
+                        loss = seg_loss + VLM_LAMBDA * (1.0 - F.cosine_similarity(v_img, t_vec, dim=1).mean())
                     scaler.scale(loss).backward()
                     scaler.step(opt)
                     scaler.update()
 
-            local_models.append({k: v.detach().cpu().clone() for k, v in m_loc.state_dict().items()})
-            local_adaps.append({k: v.detach().cpu().clone() for k, v in a_loc.state_dict().items()})
+            local_models.append({k: v.detach().to("cpu", copy=True) for k, v in m_loc.state_dict().items()})
+            local_adaps.append({k: v.detach().to("cpu", copy=True) for k, v in a_loc.state_dict().items()})
             sample_counts.append(len(env["mapping"][cid]))
-            if use_amp:
-                torch.cuda.empty_cache()
+            del opt
 
-        g_model_cpu = {k: v.detach().cpu().clone() for k, v in global_model.state_dict().items()}
-        g_adap_cpu = {k: v.detach().cpu().clone() for k, v in adapter.state_dict().items()}
+        g_model_cpu = {k: v.detach().to("cpu", copy=True) for k, v in global_sd.items()}
+        g_adap_cpu = {k: v.detach().to("cpu", copy=True) for k, v in adapter_sd.items()}
 
         new_m_sd, clip_c_backbone, mean_bn_norm = dp_simagg_adaptive_aggregate(g_model_cpu, local_models, sample_counts, clip_c_backbone, DP_SIGMA)
         new_a_sd, clip_c_adapter, _ = dp_simagg_adaptive_aggregate(g_adap_cpu, local_adaps, sample_counts, clip_c_adapter, DP_SIGMA)
@@ -164,7 +172,16 @@ def main():
             torch.save(global_model.state_dict(), out_dir / "models" / "best_global_model.pth")
             torch.save(adapter.state_dict(), out_dir / "models" / "best_adapter.pth")
 
-        logs.append({"round": rnd, "selected": [str(c) for c in selected], "clip_c_backbone": round(clip_c_backbone, 4), "mean_backbone_norm": round(mean_bn_norm, 4), "val": val_sum, "mean_dice": round(cur_md, 4), "best_mean_dice": round(best_mean_dice, 4), "time_s": round(time.time() - t0, 2)})
+        logs.append({
+            "round": rnd,
+            "selected": [str(c) for c in selected],
+            "clip_c_backbone": round(clip_c_backbone, 4),
+            "mean_backbone_norm": round(mean_bn_norm, 4),
+            "val": val_sum,
+            "mean_dice": round(cur_md, 4),
+            "best_mean_dice": round(best_mean_dice, 4),
+            "time_s": round(time.time() - t0, 2),
+        })
         with open(out_dir / "train_logs_dpsimagg.json", "w") as f:
             json.dump(logs, f, indent=2)
         print(f"[A12 WholeModel-DPSimAgg/ADPFL] Round {rnd+1:02d}/{ROUNDS} | Fast38={cur_md:.4f} | C_bn={clip_c_backbone:.3f}")
