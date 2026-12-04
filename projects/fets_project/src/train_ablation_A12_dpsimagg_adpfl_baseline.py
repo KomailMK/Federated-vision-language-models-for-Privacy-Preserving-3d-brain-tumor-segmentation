@@ -118,14 +118,12 @@ def main():
     clip_c_adapter = INIT_CLIP_C
     best_mean_dice = -1.0
     logs = []
-
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
         local_models, local_adaps, sample_counts = [], [], []
         global_sd = global_model.state_dict()
         adapter_sd = adapter.state_dict()
         t0 = time.time()
-
         for cid in selected:
             m_loc.load_state_dict(global_sd)
             a_loc.load_state_dict(adapter_sd)
@@ -134,7 +132,6 @@ def main():
             opt = optim.AdamW(list(m_loc.parameters()) + list(a_loc.parameters()), lr=LR, weight_decay=1e-5)
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
             loader = DataLoader(client_datasets[cid], batch_size=1, shuffle=True, pin_memory=use_amp)
-
             for _ in range(LOCAL_EPOCHS):
                 for batch in loader:
                     x = batch["image"].to(device, dtype=torch.float32, non_blocking=use_amp)
