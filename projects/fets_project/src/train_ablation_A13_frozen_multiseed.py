@@ -1,4 +1,3 @@
-# src/train_ablation_A13_frozen_multiseed.py
 """
 Ablation A13: Multi-Seed Frozen Adapter Initialization Replication (Seed = 123)
 Addresses Round-2 Reviewer Question 5 & Detailed Comment 2c:
@@ -62,10 +61,10 @@ def main():
     adapter.eval()
     torch.save(adapter.state_dict(), out_dir / "models" / "frozen_initial_adapter_seed123.pth")
 
-    w_eff = (adapter.fc[3].weight.detach().cpu() @ adapter.fc[1].weight.detach().cpu()).numpy()
-    sv = np.linalg.svd(w_eff, compute_uv=False)
-    sr_123 = float(np.sum(sv ** 2) / (sv[0] ** 2))
-    cond_123 = float(sv[0] / sv[-1])
+    with torch.no_grad():
+        sv = torch.linalg.svdvals((adapter.fc[3].weight @ adapter.fc[1].weight).float())
+        sr_123 = float(((sv ** 2).sum() / (sv[0] ** 2)).item())
+        cond_123 = float((sv[0] / sv[-1]).item())
     print(f"[A13 Frozen Seed={SEED}] Frozen Projection Stable Rank={sr_123:.2f}/128, Cond κ={cond_123:.2f}, Payload=0.0 MB")
 
     crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
@@ -117,7 +116,16 @@ def main():
             best_mean_dice = cur_md
             torch.save(global_model.state_dict(), out_dir / "models" / "best_global_model.pth")
 
-        logs.append({"round": rnd, "selected": [str(c) for c in selected], "stable_rank": round(sr_123, 2), "cond_num": round(cond_123, 2), "val": val_sum, "mean_dice": round(cur_md, 4), "best_mean_dice": round(best_mean_dice, 4), "time_s": round(time.time() - t0, 2)})
+        logs.append({
+            "round": rnd,
+            "selected": [str(c) for c in selected],
+            "stable_rank": round(sr_123, 2),
+            "cond_num": round(cond_123, 2),
+            "val": val_sum,
+            "mean_dice": round(cur_md, 4),
+            "best_mean_dice": round(best_mean_dice, 4),
+            "time_s": round(time.time() - t0, 2),
+        })
         with open(out_dir / "train_logs_frozen_seed123.json", "w") as f:
             json.dump(logs, f, indent=2)
         print(f"[A13 Frozen Seed={SEED}] Round {rnd+1:02d}/{ROUNDS} | Fast38={cur_md:.4f} (Best={best_mean_dice:.4f})")
@@ -125,11 +133,17 @@ def main():
     df_s123, _ = save_final_evaluation_and_comparisons("A13_frozen_seed123", out_dir, global_model, env, device)
     a3_s42_csv = env["exp_dir"] / "A3" / "final_per_case_metrics_frozen.csv"
     if a3_s42_csv.exists():
-        df_s42 = pd.read_csv(a3_s42_csv).sort_values("Subject_ID").reset_index(drop=True)
+        metric_cols = [("WT", "Dice_Whole"), ("TC", "Dice_Core"), ("ET", "Dice_Enh"), ("Mean", "Dice_Mean")]
+        df_s42 = pd.read_csv(a3_s42_csv, usecols=[col for _, col in metric_cols])
         ms_rows = []
-        for lbl, col in [("WT", "Dice_Whole"), ("TC", "Dice_Core"), ("ET", "Dice_Enh"), ("Mean", "Dice_Mean")]:
-            m42, m123 = df_s42[col].mean(), df_s123[col].mean()
-            ms_rows.append({"Subregion": lbl, "Seed42_Mean": round(m42, 4), "Seed123_Mean": round(m123, 4), "CrossSeed_Mean_SD": f"{np.mean([m42, m123]):.4f} ± {np.std([m42, m123], ddof=1):.4f}"})
+        for lbl, col in metric_cols:
+            m42, m123 = float(df_s42[col].mean()), float(df_s123[col].mean())
+            ms_rows.append({
+                "Subregion": lbl,
+                "Seed42_Mean": round(m42, 4),
+                "Seed123_Mean": round(m123, 4),
+                "CrossSeed_Mean_SD": f"{np.mean([m42, m123]):.4f} ± {np.std([m42, m123], ddof=1):.4f}",
+            })
         pd.DataFrame(ms_rows).to_csv(out_dir / "A13_frozen_multiseed_summary.csv", index=False)
 
 
