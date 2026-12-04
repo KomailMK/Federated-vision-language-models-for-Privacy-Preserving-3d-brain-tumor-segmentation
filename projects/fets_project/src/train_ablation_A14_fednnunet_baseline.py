@@ -66,6 +66,7 @@ def main():
     env = load_fets_env(proj_dim=512)
 
     global_model = make_3d_nnunet(device)
+    m_loc = copy.deepcopy(global_model)
     n_params = sum(p.numel() for p in global_model.parameters())
     mb_fp32 = n_params * 4 / 1e6
     print(f"[A14 FednnU-Net (DynUNet)] Params: {n_params:,} ({mb_fp32:.2f} MB/direction, {mb_fp32*2:.2f} MB bidirectional/client)")
@@ -78,10 +79,12 @@ def main():
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
         local_models, weights = [], []
+        global_sd = global_model.state_dict()
         t0 = time.time()
 
         for cid in selected:
-            m_loc = copy.deepcopy(global_model); m_loc.train()
+            m_loc.load_state_dict(global_sd)
+            m_loc.train()
             opt = optim.AdamW(m_loc.parameters(), lr=LR, weight_decay=1e-5)
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
             loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
@@ -98,10 +101,9 @@ def main():
                     scaler.step(opt)
                     scaler.update()
 
-            local_models.append({k: v.detach().cpu().clone() for k, v in m_loc.state_dict().items()})
+            local_models.append({k: v.detach().to("cpu", copy=True) for k, v in m_loc.state_dict().items()})
             weights.append(len(env["mapping"][cid]))
-            if use_amp:
-                torch.cuda.empty_cache()
+            del opt
 
         global_model.load_state_dict(weighted_fedavg(local_models, weights))
         val_sum = evaluate_global(global_model, env["val_fast_loader"], device, compute_hd95=False)
