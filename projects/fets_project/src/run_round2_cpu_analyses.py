@@ -85,6 +85,11 @@ def compute_roc_auc(pos_scores, neg_scores):
     return float(np.mean(comparisons))
 
 
+def _l2_normalize_rows(mat):
+    arr = np.asarray(mat, dtype=np.float64)
+    return arr / (np.linalg.norm(arr, axis=1, keepdims=True) + 1e-12)
+
+
 # ==============================================================================
 # 1. Q9: RECONCILE CONVERGENCE TRAJECTORIES (N=38 FAST-VAL vs N=246 FULL-VAL)
 # ==============================================================================
@@ -619,9 +624,10 @@ mp_s1_max = math.sqrt(4.0 / 3.0) * (1.0 + math.sqrt(128.0 / 512.0))
 mp_s1_min = math.sqrt(4.0 / 3.0) * (1.0 - math.sqrt(128.0 / 512.0))
 mp_k1 = mp_s1_max / mp_s1_min
 
-Z_real_mat = torch.cat(audit_zflat_a2, dim=0).numpy()  # (20, 128) real MRI pooled bottlenecks!
-Z_real_norm = Z_real_mat / (np.linalg.norm(Z_real_mat, axis=1, keepdims=True) + 1e-12)
-orig_real_cos = Z_real_norm @ Z_real_norm.T
+Z_real_t = torch.cat(audit_zflat_a2, dim=0)  # (20, 128) real MRI pooled bottlenecks!
+Z_real_norm_t = F.normalize(Z_real_t, dim=1, eps=1e-12)
+orig_real_cos_t = Z_real_norm_t @ Z_real_norm_t.T
+t_real_t = torch.cat(audit_true_t, dim=0)
 
 mc_rows = []
 for mode_name in ["Kaiming-Uniform Frozen MLP (A3 Family)", "QR Semi-Orthogonal Frozen MLP (A7 Family)", "Spectral-Parameterized PEFT Init (A10 Family)"]:
@@ -634,28 +640,26 @@ for mode_name in ["Kaiming-Uniform Frozen MLP (A3 Family)", "QR Semi-Orthogonal 
             nn.init.zeros_(ad.fc[1].bias)
             nn.init.orthogonal_(ad.fc[3].weight)
             nn.init.zeros_(ad.fc[3].bias)
-        W1 = ad.fc[1].weight.detach().numpy()
-        b1 = ad.fc[1].bias.detach().numpy()
-        W2 = ad.fc[3].weight.detach().numpy()
-        b2 = ad.fc[3].bias.detach().numpy()
 
-        sv1 = np.linalg.svd(W1, compute_uv=False)
-        sv_eff = np.linalg.svd(W2 @ W1, compute_uv=False)
-        k1_list.append(float(sv1[0] / sv1[-1]))
-        keff_list.append(float(sv_eff[0] / sv_eff[-1]))
-        sr_list.append(float(np.sum(sv_eff ** 2) / (sv_eff[0] ** 2)))
+        with torch.no_grad():
+            w1, b1 = ad.fc[1].weight, ad.fc[1].bias
+            w2, b2 = ad.fc[3].weight, ad.fc[3].bias
+            sv1 = torch.linalg.svdvals(w1)
+            sv_eff = torch.linalg.svdvals(w2 @ w1)
+            k1_list.append(float((sv1[0] / sv1[-1]).item()))
+            keff_list.append(float((sv_eff[0] / sv_eff[-1]).item()))
+            sr_list.append(float(((sv_eff ** 2).sum() / (sv_eff[0] ** 2)).item()))
 
-        h1 = np.maximum(0.0, Z_real_norm @ W1.T + b1)
-        z2 = h1 @ W2.T + b2
-        v_o = z2 / (np.linalg.norm(z2, axis=1, keepdims=True) + 1e-12)
-        jl_list.append(float(np.sqrt(np.mean(((v_o @ v_o.T) - orig_real_cos) ** 2))))
+            h1 = F.relu(F.linear(Z_real_norm_t, w1, b1))
+            v_o = F.normalize(F.linear(h1, w2, b2), dim=1, eps=1e-12)
+            jl_rmse = torch.sqrt(torch.mean(((v_o @ v_o.T) - orig_real_cos_t) ** 2))
+            jl_list.append(float(jl_rmse.item()))
 
-        # Measure bottleneck VLM gradient norm across the 38 real MRI bottlenecks
-        z_t = torch.tensor(Z_real_mat, dtype=torch.float32, requires_grad=True)
-        t_t = torch.cat(audit_true_t, dim=0)
+        # Measure bottleneck VLM gradient norm across the real MRI bottlenecks
+        z_t = Z_real_t.detach().requires_grad_(True)
         h_t = F.relu(F.linear(z_t, ad.fc[1].weight, ad.fc[1].bias))
         v_t = F.normalize(F.linear(h_t, ad.fc[3].weight, ad.fc[3].bias), dim=1)
-        l_v = 0.1 * (1.0 - (v_t * t_t).sum(dim=1).mean())
+        l_v = 0.1 * (1.0 - (v_t * t_real_t).sum(dim=1).mean())
         gz = torch.autograd.grad(l_v, z_t)[0]
         grad_rat_list.append(float(gz.norm(dim=1).mean().item()))
 
@@ -679,12 +683,13 @@ print(df_mc.to_string(index=False))
 print("\n[4/5] Running Cross-Modal Representational Similarity Analysis (RSA) on Real 3D MRI Scans [W3]...", flush=True)
 # Using cached morph_vecs, clip_vecs, z_vis_vecs, z_a3_vecs, z_a5_vecs from Step 2C!
 
-M_std = (np.array(morph_vecs) - np.mean(morph_vecs, axis=0)) / (np.std(morph_vecs, axis=0) + 1e-8)
-M_norm = M_std / (np.linalg.norm(M_std, axis=1, keepdims=True) + 1e-12)
-C_norm = np.array(clip_vecs) / (np.linalg.norm(clip_vecs, axis=1, keepdims=True) + 1e-12)
-Zv_norm = np.array(z_vis_vecs) / (np.linalg.norm(z_vis_vecs, axis=1, keepdims=True) + 1e-12)
-Za3_norm = np.array(z_a3_vecs) / (np.linalg.norm(z_a3_vecs, axis=1, keepdims=True) + 1e-12)
-Za5_norm = np.array(z_a5_vecs) / (np.linalg.norm(z_a5_vecs, axis=1, keepdims=True) + 1e-12)
+M_arr = np.asarray(morph_vecs, dtype=np.float64)
+M_std = (M_arr - M_arr.mean(axis=0)) / (M_arr.std(axis=0) + 1e-8)
+M_norm = _l2_normalize_rows(M_std)
+C_norm = _l2_normalize_rows(clip_vecs)
+Zv_norm = _l2_normalize_rows(z_vis_vecs)
+Za3_norm = _l2_normalize_rows(z_a3_vecs)
+Za5_norm = _l2_normalize_rows(z_a5_vecs)
 
 tri_u = np.triu_indices(len(audit_cases), k=1)
 rdm_morph = (M_norm @ M_norm.T)[tri_u]
@@ -713,29 +718,37 @@ print(df_rsa.to_string(index=False))
 # ==============================================================================
 print("\n[5/5] Computing Expanded 21-Hospital Per-Client Means & SDs Across WT, TC, ET, and Mean Dice [Q7]...")
 df_vis = loaded_dfs["run_lambda_0.0_ep_2"]
-df_a2 = loaded_dfs["run_lambda_0.1_ep_2"]
 df_a3 = loaded_dfs["A3"]
 df_a5 = loaded_dfs["A5"]
 df_a7 = loaded_dfs["A7"]
 df_a8 = loaded_dfs["A8"]
 
-for d_tmp in [df_vis, df_a2, df_a3, df_a5, df_a7, df_a8]:
-    d_tmp["Client_Num"] = d_tmp["Subject_ID"].map(lambda s: int(case_to_client.get(str(s), 0)))
+
+def _group_by_client(df):
+    df["Client_Num"] = df["Subject_ID"].map(lambda s: int(case_to_client.get(str(s), 0)))
+    return dict(tuple(df.groupby("Client_Num", sort=False)))
+
+
+g_vis = _group_by_client(df_vis)
+g_a3 = _group_by_client(df_a3)
+g_a5 = _group_by_client(df_a5)
+g_a7 = _group_by_client(df_a7)
+g_a8 = _group_by_client(df_a8)
+
+
+def fmt_ms(series):
+    return f"{series.mean():.4f} ± {series.std(ddof=0):.4f}" if len(series) > 1 else f"{series.mean():.4f} ± 0.0000"
+
 
 cli_detail_rows = []
-for c_num in sorted(df_vis["Client_Num"].unique()):
-    if c_num == 0:
-        continue
+for c_num in sorted(c for c in g_vis if c != 0):
     tier = "Mega" if c_num in (1, 18) else "Long-Tail"
-    sv = df_vis[df_vis["Client_Num"] == c_num]
-    s3 = df_a3[df_a3["Client_Num"] == c_num]
-    s5 = df_a5[df_a5["Client_Num"] == c_num]
-    s7 = df_a7[df_a7["Client_Num"] == c_num]
-    s8 = df_a8[df_a8["Client_Num"] == c_num]
+    sv = g_vis[c_num]
+    s3 = g_a3.get(c_num, df_a3.iloc[0:0])
+    s5 = g_a5.get(c_num, df_a5.iloc[0:0])
+    s7 = g_a7.get(c_num, df_a7.iloc[0:0])
+    s8 = g_a8.get(c_num, df_a8.iloc[0:0])
     n_c = len(sv)
-
-    def fmt_ms(series):
-        return f"{series.mean():.4f} ± {series.std(ddof=0):.4f}" if len(series) > 1 else f"{series.mean():.4f} ± 0.0000"
 
     cli_detail_rows.append({
         "Site": f"C{c_num} ({tier}, n={n_c})",
