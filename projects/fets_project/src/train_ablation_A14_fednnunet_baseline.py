@@ -16,7 +16,6 @@ import sys
 import time
 from pathlib import Path
 
-import numpy as np
 import torch
 import torch.optim as optim
 from torch.utils.data import DataLoader
@@ -62,7 +61,9 @@ def main():
     set_all_seeds(SEED)
 
     out_dir = PROJECT_ROOT / "experiments" / "A14"
-    (out_dir / "models").mkdir(parents=True, exist_ok=True)
+    models_dir = out_dir / "models"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    log_path = out_dir / "train_logs_fednnunet.json"
     env = load_fets_env(proj_dim=512)
 
     global_model = make_3d_nnunet(device)
@@ -109,16 +110,26 @@ def main():
             weights.append(len(env["mapping"][cid]))
             del opt
 
-        global_model.load_state_dict(weighted_fedavg(local_models, weights))
+        agg_sd = weighted_fedavg(local_models, weights)
+        global_model.load_state_dict(agg_sd)
         val_sum = evaluate_global(global_model, env["val_fast_loader"], device, compute_hd95=False)
-        cur_md = float(np.mean([val_sum["whole"][0], val_sum["core"][0], val_sum["enh"][0]]))
-        torch.save(global_model.state_dict(), out_dir / "models" / f"global_round_{rnd}.pth")
+        cur_md = float(val_sum["whole"][0] + val_sum["core"][0] + val_sum["enh"][0]) / 3.0
+        torch.save(agg_sd, models_dir / f"global_round_{rnd}.pth")
         if cur_md > best_mean_dice:
             best_mean_dice = cur_md
-            torch.save(global_model.state_dict(), out_dir / "models" / "best_global_model.pth")
+            torch.save(agg_sd, models_dir / "best_global_model.pth")
 
-        logs.append({"round": rnd, "selected": [str(c) for c in selected], "params": n_params, "mb_fp32": round(mb_fp32, 2), "val": val_sum, "mean_dice": round(cur_md, 4), "best_mean_dice": round(best_mean_dice, 4), "time_s": round(time.time() - t0, 2)})
-        with open(out_dir / "train_logs_fednnunet.json", "w") as f:
+        logs.append({
+            "round": rnd,
+            "selected": [str(c) for c in selected],
+            "params": n_params,
+            "mb_fp32": round(mb_fp32, 2),
+            "val": val_sum,
+            "mean_dice": round(cur_md, 4),
+            "best_mean_dice": round(best_mean_dice, 4),
+            "time_s": round(time.time() - t0, 2),
+        })
+        with open(log_path, "w") as f:
             json.dump(logs, f, indent=2)
         print(f"[A14 FednnU-Net] Round {rnd+1:02d}/{ROUNDS} | Fast38={cur_md:.4f} (Best={best_mean_dice:.4f})")
 
