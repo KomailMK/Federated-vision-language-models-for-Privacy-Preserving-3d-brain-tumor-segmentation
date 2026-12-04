@@ -1,13 +1,3 @@
-"""
-Ablation A11: Like-for-Like FeTS 2024 FedPID Aggregator Baseline on 3D SegResNet
-Addresses Round-2 Reviewer Question 3, Weakness 4, & Detailed Comment 2d:
-- Implements the Proportional-Integral-Derivative (FedPID, Zenk et al., Nature Communications 2025)
-  stateful cost-based aggregation controller under the exact same 23-site 80/20 FeTS 2022 split
-  (N_train=1,005, N_val=246), MONAI preprocessing, m=6 subsampling, and 50-round budget!
-- By default runs Vision-Only FedPID (--lambda_vlm 0.0) for direct vision-aggregator comparison;
-  pass `--lambda_vlm 0.1` to run FedPID + Fed-VLM combined! Saves to experiments/A11/.
-"""
-
 import copy
 import json
 import random
