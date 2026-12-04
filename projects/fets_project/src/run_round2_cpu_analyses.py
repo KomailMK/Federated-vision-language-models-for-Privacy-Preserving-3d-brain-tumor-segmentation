@@ -283,14 +283,20 @@ norm_rows = []
 for name, fld in [("Trainable A2 (λ=0.1)", "run_lambda_0.1_ep_2"), ("Trainable A2 (λ=0.2)", "run_lambda_0.2_ep_2")]:
     m_dir = EXP_DIR / fld / "models"
     deltas = []
-    for r in range(49):
-        p0 = m_dir / f"adapter_round_{r}.pth"
-        p1 = m_dir / f"adapter_round_{r+1}.pth"
-        if p0.exists() and p1.exists():
-            sd0 = torch.load(p0, map_location="cpu")
-            sd1 = torch.load(p1, map_location="cpu")
-            sq = sum(((sd1[k].float() - sd0[k].float()) ** 2).sum().item() for k in sd0 if sd0[k].is_floating_point())
+    prev_sd = None
+    for r in range(50):
+        p = m_dir / f"adapter_round_{r}.pth"
+        if not p.exists():
+            prev_sd = None
+            continue
+        cur_sd = torch.load(p, map_location="cpu")
+        if prev_sd is not None:
+            sq = sum(
+                ((cur_sd[k].float() - prev_sd[k].float()) ** 2).sum().item()
+                for k in prev_sd if prev_sd[k].is_floating_point()
+            )
             deltas.append(math.sqrt(sq))
+        prev_sd = cur_sd
     if deltas:
         norm_rows.append({
             "Regime": name,
@@ -305,34 +311,36 @@ df_norms.to_csv(OUT_DIR / "Q1_empirical_adapter_delta_norms.csv", index=False)
 print("Empirical Adapter Round Delta L2 Norms:\n", df_norms.to_string(index=False))
 
 # 2B. Exact Integer-Order Binomial Moment RDP Accountant for Poisson-Subsampled Gaussian (Mironov et al. 2019)
-def exact_subsampled_gaussian_rdp_single_round(q, sigma, alpha_int):
-    """
-    Exact Rényi divergence D_alpha( (1-q) N(0, sigma^2) + q N(1, sigma^2) || N(0, sigma^2) )
-    for integer alpha >= 2 via exact log-sum-exp over binomial expansion:
-    (1 / (alpha - 1)) * log( sum_{k=0}^{alpha} C(alpha, k) (1-q)^{alpha-k} q^k exp( k(k-1) / (2 sigma^2) ) )
-    Valid for ALL sigma > 0 without high-sigma Taylor approximations!
-    """
-    ks = np.arange(0, alpha_int + 1, dtype=np.float64)
-    log_binom = sp_spec.gammaln(alpha_int + 1) - sp_spec.gammaln(ks + 1) - sp_spec.gammaln(alpha_int - ks + 1)
-    log_weights = log_binom + (alpha_int - ks) * np.log(1.0 - q) + ks * np.log(q)
-    exponents = ks * (ks - 1.0) / (2.0 * (sigma ** 2))
-    log_terms = log_weights + exponents
-    max_lt = np.max(log_terms)
-    log_moment = max_lt + np.log(np.sum(np.exp(log_terms - max_lt)))
-    return float(log_moment / (alpha_int - 1.0))
+_RDP_ALPHAS = np.arange(2, 257, dtype=np.int64)
+_RDP_ALPHAS_F = _RDP_ALPHAS.astype(np.float64)
+_RDP_PRECOMP = []
+for _a in _RDP_ALPHAS:
+    _ks = np.arange(0, int(_a) + 1, dtype=np.float64)
+    _log_binom = sp_spec.gammaln(_a + 1) - sp_spec.gammaln(_ks + 1) - sp_spec.gammaln(_a - _ks + 1)
+    _RDP_PRECOMP.append((int(_a), _ks, _log_binom, 0.5 * _ks * (_ks - 1.0)))
 
 
 def compute_exact_rdp_accountant(q, sigma_eff, rounds=50):
+    """
+    Exact Rényi divergence D_alpha( (1-q) N(0, sigma^2) + q N(1, sigma^2) || N(0, sigma^2) )
+    for integer alpha in [2, 256] via exact log-sum-exp over binomial expansion.
+    Valid for ALL sigma > 0 without high-sigma Taylor approximations.
+    """
     if sigma_eff <= 0:
         return float("inf"), float("inf"), float("inf"), 2
-    alphas = list(range(2, 257))
-    rdp_1 = np.array([exact_subsampled_gaussian_rdp_single_round(q, sigma_eff, a) for a in alphas])
+    log_1mq = math.log(1.0 - q)
+    log_q = math.log(q)
+    inv_sig2 = 1.0 / (sigma_eff ** 2)
+    rdp_1 = np.empty(len(_RDP_PRECOMP), dtype=np.float64)
+    for idx, (alpha_int, ks, log_binom, half_k_km1) in enumerate(_RDP_PRECOMP):
+        log_terms = log_binom + (alpha_int - ks) * log_1mq + ks * log_q + half_k_km1 * inv_sig2
+        rdp_1[idx] = float(sp_spec.logsumexp(log_terms) / (alpha_int - 1.0))
     rdp_R = rdp_1 * rounds
 
     def to_dp(rdp_arr, delta):
-        cands = rdp_arr + np.log(1.0 / delta) / (np.array(alphas, dtype=np.float64) - 1.0)
+        cands = rdp_arr + math.log(1.0 / delta) / (_RDP_ALPHAS_F - 1.0)
         idx = int(np.argmin(cands))
-        return float(cands[idx]), int(alphas[idx])
+        return float(cands[idx]), int(_RDP_ALPHAS[idx])
 
     eps_1_1e5, _ = to_dp(rdp_1, 1e-5)
     eps_50_1e5, opt_a = to_dp(rdp_R, 1e-5)
@@ -380,24 +388,30 @@ crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
 
 with torch.no_grad():
     for cid in audit_cases:
-        arr = np.load(PREPROC_DIR / f"{cid}.npz")
-        x_t = torch.from_numpy(arr["image"]).unsqueeze(0).float()
-        seg_np = arr["seg"]
-        y_raw = torch.from_numpy(seg_np).unsqueeze(0).long()
-        y_t = y_raw.clone()
+        with np.load(PREPROC_DIR / f"{cid}.npz") as arr:
+            x_t = torch.from_numpy(arr["image"]).unsqueeze(0).float()
+            seg_np = arr["seg"]
+        y_t = torch.from_numpy(seg_np).unsqueeze(0).long()
         y_t[y_t == 4] = 3
         y_t = torch.clamp(y_t, 0, 3).unsqueeze(1)
         t_v = F.normalize(torch.tensor(std_embs[cid], dtype=torch.float32).unsqueeze(0), dim=1)
         audit_true_t.append(t_v)
 
         # Morphology for RSA
-        v_wt = float(np.sum(seg_np > 0)) / 1000.0
-        v_tc = float(np.sum(np.isin(seg_np, [1, 3, 4]))) / 1000.0
-        v_et = float(np.sum(np.isin(seg_np, [3, 4]))) / 1000.0
-        v_ed = float(np.sum(seg_np == 2)) / 1000.0
-        coords = np.argwhere(seg_np > 0)
-        com = coords.mean(axis=0) if len(coords) > 0 else np.array([64.0, 64.0, 64.0])
-        morph_vecs.append([v_wt, v_tc, v_et, v_ed, float(com[0]), float(com[1]), float(com[2])])
+        fg = seg_np > 0
+        fg_count = int(np.count_nonzero(fg))
+        et = (seg_np == 3) | (seg_np == 4)
+        tc = et | (seg_np == 1)
+        v_wt = fg_count / 1000.0
+        v_tc = int(np.count_nonzero(tc)) / 1000.0
+        v_et = int(np.count_nonzero(et)) / 1000.0
+        v_ed = int(np.count_nonzero(seg_np == 2)) / 1000.0
+        if fg_count > 0:
+            coords = np.nonzero(fg)
+            com = (float(coords[0].mean()), float(coords[1].mean()), float(coords[2].mean()))
+        else:
+            com = (64.0, 64.0, 64.0)
+        morph_vecs.append([v_wt, v_tc, v_et, v_ed, com[0], com[1], com[2]])
         clip_vecs.append(std_embs[cid])
 
         bz2, dx2 = net_a2.encode(x_t)
@@ -434,10 +448,9 @@ train_adap_loss_a2, train_adap_loss_a5 = [], []
 
 with torch.no_grad():
     for cid in train_mia_cases:
-        arr = np.load(PREPROC_DIR / f"{cid}.npz")
-        x_t = torch.from_numpy(arr["image"]).unsqueeze(0).float()
-        y_raw = torch.from_numpy(arr["seg"]).unsqueeze(0).long()
-        y_t = y_raw.clone()
+        with np.load(PREPROC_DIR / f"{cid}.npz") as arr:
+            x_t = torch.from_numpy(arr["image"]).unsqueeze(0).float()
+            y_t = torch.from_numpy(arr["seg"]).unsqueeze(0).long()
         y_t[y_t == 4] = 3
         y_t = torch.clamp(y_t, 0, 3).unsqueeze(1)
         t_v = F.normalize(torch.tensor(std_embs[cid], dtype=torch.float32).unsqueeze(0), dim=1)
@@ -457,6 +470,18 @@ mia_backbone_a5 = compute_roc_auc([-x for x in train_seg_loss_a5], [-x for x in 
 mia_adapter_a2 = compute_roc_auc([-x for x in train_adap_loss_a2], [-x for x in val_adap_loss_a2])
 mia_adapter_a5 = compute_roc_auc([-x for x in train_adap_loss_a5], [-x for x in val_adap_loss_a5])
 
+mlp_sub = adap_a2.fc[1:]  # Linear(128,512) -> ReLU -> Linear(512,512)
+mlp_params = list(mlp_sub.parameters())
+
+# Precompute clean per-case adapter outputs and gradients once across the (sigma_dp, C) grid
+audit_base_inv = []
+for zf, true_t in zip(audit_zflat_a2, audit_true_t):
+    v_img = F.normalize(mlp_sub(zf).float(), dim=1)
+    loss = 1.0 - (v_img * true_t).sum(dim=1).mean()
+    grads = torch.autograd.grad(loss, mlp_params, create_graph=False)
+    l2_n = math.sqrt(sum((g ** 2).sum().item() for g in grads))
+    audit_base_inv.append((v_img.detach(), tuple(g.detach() for g in grads), l2_n))
+
 
 def run_inversion_audit_grid(sigma_dp, clip_c, n_cases=20):
     """
@@ -467,21 +492,15 @@ def run_inversion_audit_grid(sigma_dp, clip_c, n_cases=20):
     """
     cos_list, top1_list, top5_list, wt_err_list, et_err_list = [], [], [], [], []
     use_n = min(n_cases, len(audit_cases))
-    mlp_sub = adap_a2.fc[1:]  # Linear(128,512) -> ReLU -> Linear(512,512)
+    do_clip = sigma_dp > 0 or clip_c < 99.0
 
     for i in range(use_n):
         cid = audit_cases[i]
         zf = audit_zflat_a2[i]
         true_t = audit_true_t[i]
+        v_img_det, grads, l2_n = audit_base_inv[i]
 
-        mlp_sub.zero_grad()
-        v_img = F.normalize(mlp_sub(zf).float(), dim=1)
-        loss = 1.0 - (v_img * true_t).sum(dim=1).mean()
-        grads = torch.autograd.grad(loss, list(mlp_sub.parameters()), create_graph=False)
-
-        sq_n = sum((g ** 2).sum().item() for g in grads)
-        l2_n = math.sqrt(sq_n)
-        c_fac = max(1.0, l2_n / clip_c) if (sigma_dp > 0 or clip_c < 99.0) else 1.0
+        c_fac = max(1.0, l2_n / clip_c) if do_clip else 1.0
 
         torch.manual_seed(SEED + 1000 + i)
         obs_grads = []
@@ -489,23 +508,25 @@ def run_inversion_audit_grid(sigma_dp, clip_c, n_cases=20):
             gc = g / c_fac
             if sigma_dp > 0:
                 gc = gc + torch.normal(0.0, sigma_dp * clip_c, size=gc.size())
-            obs_grads.append(gc.detach())
+            obs_grads.append(gc)
 
         # Analytical + 60-step Adam optimization over pre-pooled MLP
-        v_init = F.normalize(-obs_grads[3].unsqueeze(0) + 0.5 * v_img.detach(), dim=1)
+        v_init = F.normalize(-obs_grads[3].unsqueeze(0) + 0.5 * v_img_det, dim=1)
         v_hat = v_init.clone().detach().requires_grad_(True)
         opt = torch.optim.Adam([v_hat], lr=0.06)
 
         for _ in range(60):
-            opt.zero_grad()
             v_hat_u = F.normalize(v_hat, dim=1)
             v_img_live = F.normalize(mlp_sub(zf).float(), dim=1)
             l_live = 1.0 - (v_img_live * v_hat_u).sum(dim=1).mean()
-            g_cand = torch.autograd.grad(l_live, list(mlp_sub.parameters()), create_graph=True)
-            norm_cand = torch.sqrt(sum((x ** 2).sum() for x in g_cand) + 1e-12)
-            scale_c = torch.clamp(norm_cand / clip_c, min=1.0) if (sigma_dp > 0 or clip_c < 99.0) else 1.0
-            match_loss = sum(((gg / scale_c - gc_obs) ** 2).sum() for gg, gc_obs in zip(g_cand, obs_grads))
-            match_loss.backward()
+            g_cand = torch.autograd.grad(l_live, mlp_params, create_graph=True)
+            if do_clip:
+                norm_cand = torch.sqrt(sum((x ** 2).sum() for x in g_cand) + 1e-12)
+                scale_c = torch.clamp(norm_cand / clip_c, min=1.0)
+                match_loss = sum(((gg / scale_c - gc_obs) ** 2).sum() for gg, gc_obs in zip(g_cand, obs_grads))
+            else:
+                match_loss = sum(((gg - gc_obs) ** 2).sum() for gg, gc_obs in zip(g_cand, obs_grads))
+            v_hat.grad = torch.autograd.grad(match_loss, v_hat)[0]
             opt.step()
 
         v_rec = F.normalize(v_hat.detach(), dim=1).numpy()[0]
