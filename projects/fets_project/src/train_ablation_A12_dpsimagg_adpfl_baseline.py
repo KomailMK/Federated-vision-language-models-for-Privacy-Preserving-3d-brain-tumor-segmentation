@@ -1,14 +1,3 @@
-"""
-Ablation A12: Whole-Model Central/Adaptive DP-FL Baseline (DP-SimAgg / ADP-FL)
-Addresses Round-2 Reviewer Question 3, Weakness 1/4, & Related Work (DP-SimAgg / ADP-FL):
-- Directly tests on FeTS 2022 what happens when adaptive L2 update clipping + server-side
-  central Gaussian DP noise (DP-SimAgg / ADP-FL) is applied to the ENTIRE 4.71M-parameter
-  3D SegResNet vision backbone (and adapter) vs. Fed-VLM's branch-selective adapter-only DP!
-- Tracks exponential moving median of client backbone update norms (ADP-FL adaptive clipping C^(r))
-  and adds central Gaussian noise N(0, (sigma_dp * C^(r) / m)^2 I) at the server aggregator.
-- Saves checkpoints, logs, and paired N=246 Wilcoxon comparisons to experiments/A12/.
-"""
-
 import copy
 import json
 import math
