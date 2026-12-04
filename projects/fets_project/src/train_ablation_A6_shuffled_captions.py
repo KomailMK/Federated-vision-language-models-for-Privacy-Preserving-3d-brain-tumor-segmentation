@@ -1,17 +1,3 @@
-# src/train_ablation_A6_shuffled_captions.py
-"""
-Ablation A6: Adversarial / Shuffled-Caption & Random-Vector Sanity Control
-Addresses Reviewer Comment (Weakness 4, Detailed Comment 2b, & Question 3):
-- Verifies that true patient-specific morphological clinical language grounding (rather than
-  generic auxiliary cosine regularization) drives the TC/ET segmentation improvements.
-- Deranges/shuffles the 1,251 CLIP text embeddings across subjects (so no patient is paired
-  with its true tumor morphology caption) at the primary operating point (VLM_LAMBDA = 0.1, LOCAL_EPOCHS = 2).
-- Also supports CONTROL_MODE = "random_gaussian" (random unit-hypersphere vectors in R^512).
-- Automatically compares against BOTH the Vision-Only SegResNet FL Baseline (run_lambda_0.0_ep_2)
-  and the Matched-Caption Fed-VLM (run_lambda_0.1_ep_2), saving paired Wilcoxon tests, 95% CIs,
-  and 300-DPI figures to experiments/A6/.
-"""
-
 import copy
 import json
 import random
