@@ -47,6 +47,7 @@ INIT_CLIP_C = 1.0
 SEED = 42
 
 
+@torch.no_grad()
 def dp_simagg_adaptive_aggregate(global_sd, local_sds, sample_counts, clip_c, sigma_dp):
     """
     Central DP-SimAgg + ADP-FL adaptive clipping:
@@ -65,21 +66,30 @@ def dp_simagg_adaptive_aggregate(global_sd, local_sds, sample_counts, clip_c, si
 
     for sd_loc, w_k in zip(local_sds, weights):
         delta = {k: (sd_loc[k] - global_sd[k]) for k in float_keys}
-        l2 = math.sqrt(sum((d.float() ** 2).sum().item() for d in delta.values()))
+        sq_sum = 0.0
+        for d in delta.values():
+            df = d.reshape(-1)
+            if df.dtype != torch.float32:
+                df = df.float()
+            sq_sum += float(torch.dot(df, df).item())
+        l2 = math.sqrt(sq_sum)
         unclipped_norms.append(l2)
-        c_fac = max(1.0, l2 / clip_c)
+        scale = w_k / max(1.0, l2 / clip_c)
         for k in float_keys:
-            agg_delta[k] += (delta[k] / c_fac) * w_k
+            agg_delta[k].add_(delta[k], alpha=scale)
 
     # Central DP-SimAgg server noise calibrated to worst-case client sensitivity (max_w * clip_c)
     noise_std = sigma_dp * clip_c * max_w
-    new_sd = copy.deepcopy(global_sd)
-    for k in float_keys:
-        noise = torch.normal(0.0, noise_std, size=agg_delta[k].size(), dtype=agg_delta[k].dtype)
-        new_sd[k] = global_sd[k] + agg_delta[k] + noise
-    for k in new_sd.keys():
-        if not new_sd[k].is_floating_point():
-            new_sd[k] = local_sds[0][k]
+    new_sd = {}
+    for k, v in global_sd.items():
+        if k in agg_delta:
+            t = agg_delta[k]
+            t.add_(v)
+            if noise_std > 0.0:
+                t.add_(torch.randn_like(t), alpha=noise_std)
+            new_sd[k] = t
+        else:
+            new_sd[k] = local_sds[0][k].clone()
 
     next_clip_c = float(0.8 * clip_c + 0.2 * max(0.05, float(np.median(unclipped_norms))))
     return new_sd, next_clip_c, float(np.mean(unclipped_norms))
