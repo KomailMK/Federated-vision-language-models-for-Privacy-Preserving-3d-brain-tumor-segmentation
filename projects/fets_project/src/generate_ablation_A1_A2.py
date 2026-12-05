@@ -286,17 +286,14 @@ def main() -> None:
     args = parse_args()
     exp_dir = args.exp_dir
     comp_fig_dir = args.comp_fig_dir if args.comp_fig_dir is not None else exp_dir / "comparison_figures"
-
     configure_plot_style(dpi=args.dpi)
     runs = discover_runs(exp_dir)
     if not runs:
         print("No valid run folders found. Please check your experiments directory.")
         return
-
     comp_fig_dir.mkdir(parents=True, exist_ok=True)
     print(f"Found {len(runs)} complete runs. Generating outputs...\n")
     palette = sns.color_palette("tab10", len(runs))
-
     save_master_table(runs, exp_dir / args.table_name)
     plot_mean_convergence(runs, palette, exp_dir / "comparison_all_runs_convergence.png")
     plot_subregion_convergence(runs, palette, comp_fig_dir / "2_convergence_subregions.png")
@@ -307,7 +304,5 @@ def main() -> None:
         comp_fig_dir / "4_ablation_per_case_boxplots.png",
     )
     print("\nAll files successfully generated and saved!")
-
-
 if __name__ == "__main__":
     main()
