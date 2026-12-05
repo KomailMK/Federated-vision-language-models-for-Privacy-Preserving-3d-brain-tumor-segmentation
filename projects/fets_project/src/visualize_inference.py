@@ -1,3 +1,4 @@
+import argparse
 import os
 import random
 from pathlib import Path
@@ -35,6 +36,18 @@ LEGEND_ELEMENTS = [
 ]
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Visualize 3D SegResNet brain tumor segmentation.")
+    parser.add_argument("--weights", type=Path, default=MODEL_WEIGHTS, help="Path to model .pth checkpoint.")
+    parser.add_argument("--preproc-dir", type=Path, default=PREPROC_DIR, help="Directory containing preprocessed .npz files.")
+    parser.add_argument("--out-dir", type=Path, default=EVAL_DIR, help="Directory to save evaluation figures.")
+    parser.add_argument("--case", type=str, default=None, help="Specific patient ID (stem or .npz filename).")
+    parser.add_argument("--seed", type=int, default=None, help="Optional RNG seed for reproducible random case selection.")
+    parser.add_argument("--dpi", type=int, default=300, help="Output figure DPI.")
+    parser.add_argument("--no-show", action="store_true", help="Save figure without opening an interactive window.")
+    return parser.parse_args()
+
+
 def load_model(weights_path: Path, device: str) -> SegResNet:
     if not weights_path.is_file():
         raise FileNotFoundError(f"Model weights not found: {weights_path}")
@@ -69,6 +82,16 @@ def pick_random_case(preproc_dir: Path) -> Path:
     return Path(chosen)
 
 
+def resolve_case(preproc_dir: Path, case: Optional[str]) -> Path:
+    if case is None:
+        return pick_random_case(preproc_dir)
+    filename = case if case.endswith(".npz") else f"{case}.npz"
+    case_path = preproc_dir / filename
+    if not case_path.is_file():
+        raise FileNotFoundError(f"Requested case not found: {case_path}")
+    return case_path
+
+
 def predict_slice(model: SegResNet, image: np.ndarray, best_z: int, device: str) -> np.ndarray:
     use_cuda = device == "cuda"
     with torch.inference_mode(), torch.amp.autocast(
@@ -82,18 +105,22 @@ def predict_slice(model: SegResNet, image: np.ndarray, best_z: int, device: str)
 
 
 def main() -> None:
-    EVAL_DIR.mkdir(parents=True, exist_ok=True)
+    args = parse_args()
+    if args.seed is not None:
+        random.seed(args.seed)
 
-    # 1. Select a random patient volume before loading heavy model weights (fail-fast)
-    random_case = pick_random_case(PREPROC_DIR)
-    patient_id = random_case.stem
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    # 1. Select patient volume before loading heavy model weights (fail-fast)
+    selected_case = resolve_case(args.preproc_dir, args.case)
+    patient_id = selected_case.stem
 
     # 2. Initialize and load SegResNet safely
-    print(f"Loading best model weights from: {MODEL_WEIGHTS.name}...")
-    model = load_model(MODEL_WEIGHTS, DEVICE)
+    print(f"Loading best model weights from: {args.weights.name}...")
+    model = load_model(args.weights, DEVICE)
     print(f"Running inference on patient: {patient_id}")
 
-    with np.load(random_case) as data:
+    with np.load(selected_case) as data:
         image = np.ascontiguousarray(data["image"], dtype=np.float32)  # (4, H, W, D)
         gt_seg = data["seg"]                                           # (H, W, D)
 
@@ -132,11 +159,12 @@ def main() -> None:
     fig.suptitle("Real-Time Brain Tumor Segmentation Inference", fontweight="bold", fontsize=14)
     fig.tight_layout(rect=[0, 0.1, 1, 0.95])
 
-    save_path = EVAL_DIR / f"{patient_id}.png"
-    fig.savefig(save_path, dpi=300, bbox_inches="tight")
+    save_path = args.out_dir / f"{patient_id}.png"
+    fig.savefig(save_path, dpi=args.dpi, bbox_inches="tight")
     print(f"Evaluation plot successfully saved to: {save_path}")
 
-    plt.show()
+    if not args.no_show:
+        plt.show()
     plt.close(fig)
 
 
