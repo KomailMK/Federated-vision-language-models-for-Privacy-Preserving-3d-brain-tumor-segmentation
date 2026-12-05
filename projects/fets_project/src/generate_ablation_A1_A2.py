@@ -46,15 +46,7 @@ def configure_plot_style(dpi: int = 300) -> None:
     """Apply standardized academic paper styling to Matplotlib."""
     plt.rcParams.update({
         "font.size": 11,
-        "axes.titlesize": 13,
-        "axes.titleweight": "bold",
-        "axes.labelsize": 11,
-        "axes.labelweight": "bold",
-        "figure.dpi": dpi,
-        "savefig.dpi": dpi,
-        "savefig.bbox": "tight",
-        "axes.spines.top": False,
-        "axes.spines.right": False,
+        "axes.titlesize": 13,"axes.titleweight": "bold","axes.labelsize": 11,"axes.labelweight": "bold","figure.dpi": dpi,"savefig.dpi": dpi,"savefig.bbox": "tight","axes.spines.top": False,"axes.spines.right": False,
     })
 
 
