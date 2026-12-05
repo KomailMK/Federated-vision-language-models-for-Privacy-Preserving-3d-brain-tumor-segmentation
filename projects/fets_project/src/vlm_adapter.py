@@ -1,4 +1,6 @@
 # src/vlm_adapter.py
+from typing import Tuple
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -24,6 +26,32 @@ class VLMAdapter(nn.Module):
             nn.ReLU(inplace=True),
             nn.Linear(proj_dim, proj_dim),
         )
+
+    def freeze(self) -> "VLMAdapter":
+        """Disable gradients and switch adapter to eval mode for 0-MB frozen regimes."""
+        self.requires_grad_(False)
+        return self.eval()
+
+    def init_orthogonal(self) -> "VLMAdapter":
+        """Apply QR semi-orthogonal weight initialization with zero biases (κ = 1.0)."""
+        with torch.no_grad():
+            nn.init.orthogonal_(self.fc[1].weight)
+            nn.init.zeros_(self.fc[1].bias)
+            nn.init.orthogonal_(self.fc[3].weight)
+            nn.init.zeros_(self.fc[3].bias)
+        return self
+
+    def effective_weight(self) -> torch.Tensor:
+        """Composite linear projection W_2 @ W_1 with shape (proj_dim, in_channels)."""
+        return self.fc[3].weight @ self.fc[1].weight
+
+    @torch.no_grad()
+    def spectral_stats(self) -> Tuple[float, float]:
+        """Return (stable_rank, condition_number) of the composite projection W_2 @ W_1."""
+        sv = torch.linalg.svdvals(self.effective_weight().float())
+        stable_rank = float(((sv ** 2).sum() / (sv[0] ** 2).clamp_min(1e-12)).item())
+        cond_num = float((sv[0] / sv[-1].clamp_min(1e-12)).item())
+        return stable_rank, cond_num
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if x.ndim == 5:
