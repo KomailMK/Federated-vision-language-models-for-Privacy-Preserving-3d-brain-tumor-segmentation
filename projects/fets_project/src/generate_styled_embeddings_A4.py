@@ -1,14 +1,11 @@
-# src/generate_styled_embeddings_A4.py
 import argparse
 import json
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
-
 import numpy as np
 import pandas as pd
 import torch
 from transformers import CLIPTextModel, CLIPTokenizer
-
 # Default paths & constants
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 PREPROC_DIR = PROJECT_ROOT / "data_preproc"
@@ -16,8 +13,6 @@ CLIENTS_CSV = PROJECT_ROOT / "src" / "clients.csv"
 OUT_DIR = PROJECT_ROOT / "experiments" / "A4"
 DEFAULT_MODEL = "openai/clip-vit-base-patch32"
 DEFAULT_BATCH_SIZE = 64
-
-
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Generate A4 heterogeneous styled captions and CLIP text embeddings."
