@@ -1,3 +1,4 @@
+import argparse
 import json
 import re
 from pathlib import Path
@@ -13,7 +14,6 @@ import seaborn as sns
 # ==========================================
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 EXP_DIR = PROJECT_ROOT / "experiments"
-COMP_FIG_DIR = EXP_DIR / "comparison_figures"
 
 _LAMBDA_RE = re.compile(r"lambda_([0-9.]+)")
 _EPOCH_RE = re.compile(r"ep_?(\d+)")
@@ -31,6 +31,15 @@ REGIONS = (
     ("core", "Tumor Core (TC)"),
     ("enh", "Enhancing Tumor (ET)"),
 )
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Generate Ablation A1/A2 master table and figures.")
+    parser.add_argument("--exp-dir", type=Path, default=EXP_DIR, help="Root experiments directory containing run_lambda_* folders.")
+    parser.add_argument("--comp-fig-dir", type=Path, default=None, help="Output directory for comparison figures (default: <exp-dir>/comparison_figures).")
+    parser.add_argument("--table-name", type=str, default="ablation_master_table.csv", help="Filename for the master ablation CSV inside exp-dir.")
+    parser.add_argument("--dpi", type=int, default=300, help="Output DPI for generated figures.")
+    return parser.parse_args()
 
 
 def configure_plot_style(dpi: int = 300) -> None:
@@ -68,6 +77,9 @@ def parse_run_name(folder_name: str) -> Tuple[float, int, str, Tuple[float, int]
 
 def discover_runs(exp_dir: Path) -> List[Dict[str, Any]]:
     """Scan experiment directory for completed run_lambda_* runs and cache trajectories."""
+    if not exp_dir.is_dir():
+        raise FileNotFoundError(f"Experiments directory not found: {exp_dir}")
+
     runs: List[Dict[str, Any]] = []
     print(f"Scanning {exp_dir} for run folders...")
 
@@ -271,25 +283,28 @@ def plot_metric_comparisons(
 
 
 def main() -> None:
-    configure_plot_style()
-    COMP_FIG_DIR.mkdir(parents=True, exist_ok=True)
+    args = parse_args()
+    exp_dir = args.exp_dir
+    comp_fig_dir = args.comp_fig_dir if args.comp_fig_dir is not None else exp_dir / "comparison_figures"
 
-    runs = discover_runs(EXP_DIR)
+    configure_plot_style(dpi=args.dpi)
+    runs = discover_runs(exp_dir)
     if not runs:
         print("No valid run folders found. Please check your experiments directory.")
         return
 
+    comp_fig_dir.mkdir(parents=True, exist_ok=True)
     print(f"Found {len(runs)} complete runs. Generating outputs...\n")
     palette = sns.color_palette("tab10", len(runs))
 
-    save_master_table(runs, EXP_DIR / "ablation_master_table.csv")
-    plot_mean_convergence(runs, palette, EXP_DIR / "comparison_all_runs_convergence.png")
-    plot_subregion_convergence(runs, palette, COMP_FIG_DIR / "2_convergence_subregions.png")
+    save_master_table(runs, exp_dir / args.table_name)
+    plot_mean_convergence(runs, palette, exp_dir / "comparison_all_runs_convergence.png")
+    plot_subregion_convergence(runs, palette, comp_fig_dir / "2_convergence_subregions.png")
     plot_metric_comparisons(
         runs,
         palette,
-        COMP_FIG_DIR / "3_ablation_bar_comparison.png",
-        COMP_FIG_DIR / "4_ablation_per_case_boxplots.png",
+        comp_fig_dir / "3_ablation_bar_comparison.png",
+        comp_fig_dir / "4_ablation_per_case_boxplots.png",
     )
     print("\nAll files successfully generated and saved!")
 
