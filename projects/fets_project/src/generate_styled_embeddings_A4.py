@@ -14,6 +14,7 @@ CLIENTS_CSV = PROJECT_ROOT / "src" / "clients.csv"
 OUT_DIR = PROJECT_ROOT / "experiments" / "A4"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 OUT_EMB_FILE = OUT_DIR / "styled_text_embeddings_A4.json"
+BATCH_SIZE = 64
 
 # Load client mapping to apply styles based on hospital
 df = pd.read_csv(CLIENTS_CSV, usecols=["Subject_ID", "Partition_ID"])
@@ -81,27 +82,35 @@ def generate_styled_caption(seg, case_id):
 
 device = "cuda" if torch.cuda.is_available() else "cpu"
 print(f"Generating styled captions and extracting CLIP embeddings on {device}...")
+
+case_ids = []
+captions = []
+captions_log = {}
+
+for npz in sorted(PREPROC_DIR.glob("*.npz")):
+    case_id = npz.stem
+    with np.load(npz) as data:
+        seg = data["seg"]
+    text = generate_styled_caption(seg, case_id)
+    case_ids.append(case_id)
+    captions.append(text)
+    captions_log[case_id] = text
+
 tokenizer = CLIPTokenizer.from_pretrained("openai/clip-vit-base-patch32")
 text_model = CLIPTextModel.from_pretrained("openai/clip-vit-base-patch32").eval().to(device)
 
 embeddings = {}
-captions_log = {}
-
 with torch.inference_mode():
-    for npz in sorted(PREPROC_DIR.glob("*.npz")):
-        case_id = npz.stem
-        with np.load(npz) as data:
-            seg = data["seg"]
-
-        # Generate string
-        text = generate_styled_caption(seg, case_id)
-        captions_log[case_id] = text
-
-        # Extract 512-D embedding
-        inputs = tokenizer(text, return_tensors="pt", padding=True, truncation=True).to(device)
+    for start in range(0, len(captions), BATCH_SIZE):
+        batch_ids = case_ids[start : start + BATCH_SIZE]
+        batch_texts = captions[start : start + BATCH_SIZE]
+        inputs = tokenizer(batch_texts, return_tensors="pt", padding=True, truncation=True).to(device)
         out = text_model(**inputs)
-        emb = out.last_hidden_state.mean(dim=1).cpu().numpy()[0]
-        embeddings[case_id] = emb.tolist()
+        # Mask out padded positions so batched pooling matches single-sample mean(dim=1)
+        attn_mask = inputs["attention_mask"].unsqueeze(-1).to(out.last_hidden_state.dtype)
+        pooled = (out.last_hidden_state * attn_mask).sum(dim=1) / attn_mask.sum(dim=1).clamp_min(1.0)
+        for cid, vec in zip(batch_ids, pooled.cpu().numpy()):
+            embeddings[cid] = vec.tolist()
 
 # Save embeddings for training
 with open(OUT_EMB_FILE, "w", encoding="utf-8") as f:
