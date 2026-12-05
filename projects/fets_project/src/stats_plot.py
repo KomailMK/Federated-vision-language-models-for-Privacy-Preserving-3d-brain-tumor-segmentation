@@ -1,4 +1,5 @@
 # src/stats_plot.py
+import argparse
 import json
 from pathlib import Path
 from typing import Dict, Tuple
@@ -19,6 +20,19 @@ PREPROC_DIR = PROJECT_ROOT / "data_preproc"
 CAPTIONS_FILE = SRC_DIR / "captions.json" if (SRC_DIR / "captions.json").exists() else PROJECT_ROOT / "captions.json"
 FIG_DIR = PROJECT_ROOT / "figures"
 STATS_DIR = PROJECT_ROOT / "stats_csv"
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Generate FeTS/BraTS dataset statistics, volume distributions, and overlay plots."
+    )
+    parser.add_argument("--clients-csv", type=Path, default=CLIENTS_CSV, help="Path to clients.csv mapping file.")
+    parser.add_argument("--preproc-dir", type=Path, default=PREPROC_DIR, help="Directory containing preprocessed .npz volumes.")
+    parser.add_argument("--captions-file", type=Path, default=CAPTIONS_FILE, help="Optional captions.json file.")
+    parser.add_argument("--fig-dir", type=Path, default=FIG_DIR, help="Output directory for PNG figures.")
+    parser.add_argument("--stats-dir", type=Path, default=STATS_DIR, help="Output directory for summary CSVs.")
+    parser.add_argument("--dpi", type=int, default=300, help="Output DPI for generated figures.")
+    return parser.parse_args()
 
 
 def configure_plot_style(dpi: int = 300) -> None:
@@ -52,6 +66,8 @@ def _sort_by_partition(df_part: pd.DataFrame) -> pd.DataFrame:
 
 
 def load_clients(clients_csv: Path) -> pd.DataFrame:
+    if not clients_csv.is_file():
+        raise FileNotFoundError(f"Clients CSV not found: {clients_csv}")
     df = pd.read_csv(clients_csv, usecols=["Subject_ID", "Partition_ID"])
     df["Subject_ID"] = df["Subject_ID"].astype(str).str.strip()
     df["Partition_ID"] = df["Partition_ID"].astype(str).str.strip()
@@ -172,6 +188,9 @@ def get_subject_metrics(
     preproc_dir: Path,
     real_captions: Dict[str, str],
 ) -> pd.DataFrame:
+    if not preproc_dir.is_dir():
+        raise FileNotFoundError(f"Preprocessed data directory not found: {preproc_dir}")
+
     records = []
     found_files = 0
     missing_files = 0
@@ -406,41 +425,44 @@ def export_summary_table(metrics_df: pd.DataFrame, stats_dir: Path) -> pd.DataFr
 
 
 def main() -> None:
-    configure_plot_style()
-    FIG_DIR.mkdir(parents=True, exist_ok=True)
-    STATS_DIR.mkdir(parents=True, exist_ok=True)
-
-    df = load_clients(CLIENTS_CSV)
+    args = parse_args()
+    df = load_clients(args.clients_csv)
     if df.empty:
-        print(f"No client rows found in {CLIENTS_CSV}.")
+        print(f"No client rows found in {args.clients_csv}.")
         return
+    if not args.preproc_dir.is_dir():
+        raise FileNotFoundError(f"Preprocessed data directory not found: {args.preproc_dir}")
 
-    real_captions = load_captions(CAPTIONS_FILE)
+    configure_plot_style(dpi=args.dpi)
+    args.fig_dir.mkdir(parents=True, exist_ok=True)
+    args.stats_dir.mkdir(parents=True, exist_ok=True)
+
+    real_captions = load_captions(args.captions_file)
 
     print("1. Generating Cases per Client stats and charts...", flush=True)
-    client_counts = build_client_counts(df, STATS_DIR)
-    plot_client_counts(client_counts, FIG_DIR)
+    client_counts = build_client_counts(df, args.stats_dir)
+    plot_client_counts(client_counts, args.fig_dir)
 
-    print("2. Computing Tumor Volumes and Caption Lengths from ../data_preproc...", flush=True)
-    metrics_df = get_subject_metrics(df, PREPROC_DIR, real_captions)
-    metrics_df.to_csv(STATS_DIR / "subject_tumor_and_caption_metrics.csv", index=False)
+    print(f"2. Computing Tumor Volumes and Caption Lengths from {args.preproc_dir}...", flush=True)
+    metrics_df = get_subject_metrics(df, args.preproc_dir, real_captions)
+    metrics_df.to_csv(args.stats_dir / "subject_tumor_and_caption_metrics.csv", index=False)
     if metrics_df.empty:
-        print(f"No preprocessed .npz files matched in {PREPROC_DIR}; skipping volume and overlay plots.")
+        print(f"No preprocessed .npz files matched in {args.preproc_dir}; skipping volume and overlay plots.")
         return
 
     print("3. Generating Tumor Volume Histograms and 23-Client Boxplots...", flush=True)
-    plot_volume_distributions(metrics_df, client_counts, FIG_DIR)
+    plot_volume_distributions(metrics_df, client_counts, args.fig_dir)
 
     print("4. Generating Caption Length Distribution...", flush=True)
-    plot_caption_lengths(metrics_df, FIG_DIR)
+    plot_caption_lengths(metrics_df, args.fig_dir)
 
     print("5. Generating 3 Clients x 3 Cases MRI + Mask Overlay Grid...", flush=True)
-    plot_example_overlays(metrics_df, client_counts, PREPROC_DIR, FIG_DIR)
+    plot_example_overlays(metrics_df, client_counts, args.preproc_dir, args.fig_dir)
 
     print("6. Exporting Paper Dataset Summary Table...", flush=True)
-    export_summary_table(metrics_df, STATS_DIR)
+    export_summary_table(metrics_df, args.stats_dir)
 
-    print(f"\nDone! Updated high-res PNGs saved to '{FIG_DIR}' and CSVs saved to '{STATS_DIR}'.", flush=True)
+    print(f"\nDone! Updated high-res PNGs saved to '{args.fig_dir}' and CSVs saved to '{args.stats_dir}'.", flush=True)
 
 
 if __name__ == "__main__":
