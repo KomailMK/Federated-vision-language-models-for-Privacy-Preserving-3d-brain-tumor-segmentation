@@ -27,6 +27,9 @@ class VLMAdapter(nn.Module):
             nn.Linear(proj_dim, proj_dim),
         )
 
+    def extra_repr(self) -> str:
+        return f"in_channels={self.in_channels}, proj_dim={self.proj_dim}, eps={self.eps}"
+
     def freeze(self) -> "VLMAdapter":
         """Disable gradients and switch adapter to eval mode for 0-MB frozen regimes."""
         self.requires_grad_(False)
@@ -53,10 +56,23 @@ class VLMAdapter(nn.Module):
         cond_num = float((sv[0] / sv[-1].clamp_min(1e-12)).item())
         return stable_rank, cond_num
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, normalize: bool = True) -> torch.Tensor:
         if x.ndim == 5:
             x = x.mean(dim=(2, 3, 4))  # (B, C) global average pooling
         elif x.ndim != 2:
             x = x.flatten(1)
         x = self.fc[3](self.fc[2](self.fc[1](x)))  # (B, proj_dim)
-        return F.normalize(x, p=2.0, dim=1, eps=self.eps)
+        return F.normalize(x, p=2.0, dim=1, eps=self.eps) if normalize else x
+
+
+if __name__ == "__main__":
+    ad = VLMAdapter(in_channels=128, proj_dim=512)
+    y5 = ad(torch.randn(2, 128, 8, 8, 8))
+    y2 = ad(torch.randn(2, 128))
+    assert y5.shape == (2, 512) and y2.shape == (2, 512)
+    assert torch.allclose(y5.norm(dim=1), torch.ones(2), atol=1e-5)
+    assert set(ad.state_dict().keys()) == {"fc.1.weight", "fc.1.bias", "fc.3.weight", "fc.3.bias"}
+    ad.init_orthogonal().freeze()
+    sr, cond = ad.spectral_stats()
+    assert abs(cond - 1.0) < 1e-4 and sum(p.numel() for p in ad.parameters() if p.requires_grad) == 0
+    print(f"[Self-Check OK] VLMAdapter out={tuple(y5.shape)}, ortho sr={sr:.1f}/128, cond={cond:.4f}")
