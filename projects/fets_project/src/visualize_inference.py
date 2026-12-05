@@ -1,6 +1,7 @@
 import os
 import random
 from pathlib import Path
+from typing import Optional
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -35,6 +36,8 @@ LEGEND_ELEMENTS = [
 
 
 def load_model(weights_path: Path, device: str) -> SegResNet:
+    if not weights_path.is_file():
+        raise FileNotFoundError(f"Model weights not found: {weights_path}")
     model = SegResNet(
         spatial_dims=3,
         init_filters=16,
@@ -51,16 +54,27 @@ def load_model(weights_path: Path, device: str) -> SegResNet:
 
 
 def pick_random_case(preproc_dir: Path) -> Path:
+    if not preproc_dir.is_dir():
+        raise FileNotFoundError(f"Preprocessed directory not found: {preproc_dir}")
+    chosen: Optional[str] = None
+    count = 0
     with os.scandir(preproc_dir) as entries:
-        all_cases = [e.path for e in entries if e.is_file() and e.name.endswith(".npz")]
-    if not all_cases:
+        for entry in entries:
+            if entry.is_file() and entry.name.endswith(".npz"):
+                count += 1
+                if random.randrange(count) == 0:
+                    chosen = entry.path
+    if chosen is None:
         raise FileNotFoundError(f"No preprocessed .npz files found in {preproc_dir}")
-    return Path(random.choice(all_cases))
+    return Path(chosen)
 
 
 def predict_slice(model: SegResNet, image: np.ndarray, best_z: int, device: str) -> np.ndarray:
-    with torch.inference_mode(), torch.amp.autocast(device_type=device, enabled=(device == "cuda")):
-        img_tensor = torch.from_numpy(image).unsqueeze(0).to(device)
+    use_cuda = device == "cuda"
+    with torch.inference_mode(), torch.amp.autocast(
+        device_type="cuda" if use_cuda else "cpu", enabled=use_cuda
+    ):
+        img_tensor = torch.from_numpy(image).unsqueeze(0).to(device, non_blocking=use_cuda)
         logits = model(img_tensor)
         pred_2d = logits[0, :, :, :, best_z].argmax(dim=0).to(torch.uint8).cpu().numpy()
     pred_2d[pred_2d == 3] = 4
@@ -69,19 +83,19 @@ def predict_slice(model: SegResNet, image: np.ndarray, best_z: int, device: str)
 
 def main() -> None:
     EVAL_DIR.mkdir(parents=True, exist_ok=True)
-    print(f"Loading best model weights from: {MODEL_WEIGHTS.name}...")
 
-    # 1. Initialize and load SegResNet safely
-    model = load_model(MODEL_WEIGHTS, DEVICE)
-
-    # 2. Select and load a random patient volume
+    # 1. Select a random patient volume before loading heavy model weights (fail-fast)
     random_case = pick_random_case(PREPROC_DIR)
     patient_id = random_case.stem
+
+    # 2. Initialize and load SegResNet safely
+    print(f"Loading best model weights from: {MODEL_WEIGHTS.name}...")
+    model = load_model(MODEL_WEIGHTS, DEVICE)
     print(f"Running inference on patient: {patient_id}")
 
     with np.load(random_case) as data:
-        image = np.asarray(data["image"], dtype=np.float32)  # (4, H, W, D)
-        gt_seg = data["seg"]                                 # (H, W, D)
+        image = np.ascontiguousarray(data["image"], dtype=np.float32)  # (4, H, W, D)
+        gt_seg = data["seg"]                                           # (H, W, D)
 
         # 3. Find the axial slice with the largest tumor cross-section and keep only its 2D mask
         z_sums = np.count_nonzero(gt_seg, axis=(0, 1))
