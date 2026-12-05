@@ -2,7 +2,7 @@ import argparse
 import os
 import random
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -104,6 +104,57 @@ def predict_slice(model: SegResNet, image: np.ndarray, best_z: int, device: str)
     return pred_2d
 
 
+def compute_slice_dice(gt_2d: np.ndarray, pred_2d: np.ndarray) -> Dict[str, Optional[float]]:
+    subregions = (
+        ("WT", gt_2d > 0, pred_2d > 0),
+        ("TC", (gt_2d == 1) | (gt_2d == 3) | (gt_2d == 4), (pred_2d == 1) | (pred_2d == 3) | (pred_2d == 4)),
+        ("ET", (gt_2d == 3) | (gt_2d == 4), (pred_2d == 3) | (pred_2d == 4)),
+    )
+    scores: Dict[str, Optional[float]] = {}
+    for name, gt_mask, pred_mask in subregions:
+        denom = int(np.count_nonzero(gt_mask)) + int(np.count_nonzero(pred_mask))
+        if denom == 0:
+            scores[name] = None
+        else:
+            inter = int(np.count_nonzero(gt_mask & pred_mask))
+            scores[name] = 2.0 * inter / denom
+    return scores
+
+
+def render_figure(
+    patient_id: str,
+    best_z: int,
+    img_2d_flair: np.ndarray,
+    gt_2d: np.ndarray,
+    pred_2d: np.ndarray,
+    dice_scores: Dict[str, Optional[float]],
+) -> plt.Figure:
+    flair_vmin = float(img_2d_flair.min())
+    flair_vmax = float(img_2d_flair.max())
+    dice_str = " | ".join(
+        f"{k}={v:.3f}" if v is not None else f"{k}=N/A" for k, v in dice_scores.items()
+    )
+
+    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+    panels = (
+        (f"{patient_id} (FLAIR, z={best_z})", None),
+        ("Ground Truth (Human Expert)", gt_2d),
+        (f"Model Prediction ({dice_str})", pred_2d),
+    )
+
+    for ax, (title, overlay) in zip(axes, panels):
+        ax.imshow(img_2d_flair, cmap="gray", vmin=flair_vmin, vmax=flair_vmax)
+        if overlay is not None:
+            ax.imshow(overlay, cmap=BRATS_CMAP, vmin=0, vmax=4, interpolation="nearest")
+        ax.set_title(title)
+        ax.axis("off")
+
+    fig.legend(handles=LEGEND_ELEMENTS, loc="lower center", ncol=3, bbox_to_anchor=(0.5, 0.05))
+    fig.suptitle("Real-Time Brain Tumor Segmentation Inference", fontweight="bold", fontsize=14)
+    fig.tight_layout(rect=[0, 0.1, 1, 0.95])
+    return fig
+
+
 def main() -> None:
     args = parse_args()
     if args.seed is not None:
@@ -137,28 +188,14 @@ def main() -> None:
     img_2d_flair = np.rot90(image[3, :, :, best_z]).copy()
     del image, model
 
-    # 5. Plot and save (precompute FLAIR contrast bounds once for all 3 panels)
-    flair_vmin = float(img_2d_flair.min())
-    flair_vmax = float(img_2d_flair.max())
-
-    fig, axes = plt.subplots(1, 3, figsize=(15, 5))
-    panels = (
-        (f"{patient_id} (FLAIR)", None),
-        ("Ground Truth (Human Expert)", gt_2d),
-        ("Model Prediction", pred_2d),
+    # 5. Compute slice-level Dice metrics, plot, and save
+    dice_scores = compute_slice_dice(gt_2d, pred_2d)
+    dice_summary = ", ".join(
+        f"{k}={v:.4f}" if v is not None else f"{k}=N/A" for k, v in dice_scores.items()
     )
+    print(f"Slice {best_z} Dice: {dice_summary}")
 
-    for ax, (title, overlay) in zip(axes, panels):
-        ax.imshow(img_2d_flair, cmap="gray", vmin=flair_vmin, vmax=flair_vmax)
-        if overlay is not None:
-            ax.imshow(overlay, cmap=BRATS_CMAP, vmin=0, vmax=4, interpolation="nearest")
-        ax.set_title(title)
-        ax.axis("off")
-
-    fig.legend(handles=LEGEND_ELEMENTS, loc="lower center", ncol=3, bbox_to_anchor=(0.5, 0.05))
-    fig.suptitle("Real-Time Brain Tumor Segmentation Inference", fontweight="bold", fontsize=14)
-    fig.tight_layout(rect=[0, 0.1, 1, 0.95])
-
+    fig = render_figure(patient_id, best_z, img_2d_flair, gt_2d, pred_2d, dice_scores)
     save_path = args.out_dir / f"{patient_id}.png"
     fig.savefig(save_path, dpi=args.dpi, bbox_inches="tight")
     print(f"Evaluation plot successfully saved to: {save_path}")
