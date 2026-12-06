@@ -1,22 +1,30 @@
 import random
 from pathlib import Path
+from typing import Union
 
 import matplotlib.pyplot as plt
 import numpy as np
-from matplotlib.colors import BoundaryNorm, ListedColormap
+from matplotlib.colors import BoundaryNorm, ListedColormap, to_rgba
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_PREPROC_DIR = PROJECT_ROOT / "data_preproc" / "monai"
 DEFAULT_SAVE_PATH = PROJECT_ROOT / "preproc_check_monai.png"
 SEQUENCES = ("T1", "T1ce", "T2", "FLAIR")
+SEG_COLORS = ("black", "#e41a1c", "#4daf4a", "#377eb8", "#ffff33")
 
 
 def verify_and_visualize(
-    preproc_dir=DEFAULT_PREPROC_DIR,
-    num_samples=4,
-    save_path=DEFAULT_SAVE_PATH,
-):
+    preproc_dir: Union[str, Path] = DEFAULT_PREPROC_DIR,
+    num_samples: int = 4,
+    save_path: Union[str, Path] = DEFAULT_SAVE_PATH,
+) -> None:
+    if num_samples <= 0:
+        raise ValueError(f"num_samples must be positive, got {num_samples}")
+
     preproc_dir = Path(preproc_dir)
+    if not preproc_dir.is_dir():
+        raise FileNotFoundError(f"Preprocessed directory not found: {preproc_dir}")
+
     save_path = Path(save_path)
     npz_files = sorted(preproc_dir.glob("*.npz"))
 
@@ -27,9 +35,9 @@ def verify_and_visualize(
     print(f"Found {len(npz_files)} preprocessed .npz files.")
     sample_files = random.sample(npz_files, min(num_samples, len(npz_files)))
 
-    # Discrete colormap for BraTS/FeTS labels: 0=Bg, 1=NCR/NET (Red), 2=ED (Green), 4=ET (Yellow)
-    colors = ["black", "#e41a1c", "#4daf4a", "#377eb8", "#ffff33"]
-    cmap_seg = ListedColormap(colors)
+    # Discrete colormaps for BraTS/FeTS labels: 0=Bg, 1=NCR/NET (Red), 2=ED (Green), 4=ET (Yellow)
+    cmap_seg = ListedColormap(SEG_COLORS)
+    cmap_overlay = ListedColormap([(0.0, 0.0, 0.0, 0.0)] + [to_rgba(c, 0.55) for c in SEG_COLORS[1:]])
     norm_seg = BoundaryNorm([-0.5, 0.5, 1.5, 2.5, 3.5, 4.5], cmap_seg.N)
 
     fig, axes = plt.subplots(
@@ -40,18 +48,33 @@ def verify_and_visualize(
 
     for row_idx, fpath in enumerate(sample_files):
         with np.load(fpath) as data:
+            if "image" not in data or "seg" not in data:
+                print(f"\n--- {fpath.name} ---")
+                print(f"  [WARNING] Missing 'image' or 'seg' key (found: {list(data.files)}); skipping.")
+                for col_idx in range(6):
+                    axes[row_idx, col_idx].axis("off")
+                continue
             img = data["image"]  # Expected: (4, 128, 128, 128), float32
             seg = data["seg"]    # Expected: (128, 128, 128), uint8
+
+        print(f"\n--- {fpath.name} ---")
+        if img.ndim != 4 or img.shape[0] != 4 or seg.ndim != 3 or img.shape[1:] != seg.shape:
+            print(f"  [WARNING] Shape mismatch: image={img.shape}, seg={seg.shape}; skipping plot.")
+            for col_idx in range(6):
+                axes[row_idx, col_idx].axis("off")
+            continue
 
         unique_labels = [int(v) for v in np.unique(seg)]
         z_counts = np.count_nonzero(seg, axis=(0, 1))
         tumor_voxels = int(z_counts.sum())
+        has_nonfinite = not np.isfinite(img).all()
 
         # Terminal diagnostic print
-        print(f"\n--- {fpath.name} ---")
-        print(f"  image shape : {img.shape} | dtype: {img.dtype} | min: {img.min():.2f}, max: {img.max():.2f}")
+        print(f"  image shape : {img.shape} | dtype: {img.dtype} | min: {np.nanmin(img):.2f}, max: {np.nanmax(img):.2f}")
         print(f"  seg shape   : {seg.shape}   | dtype: {seg.dtype} | unique labels: {unique_labels}")
         print(f"  tumor voxels: {tumor_voxels}")
+        if has_nonfinite:
+            print("  [WARNING] Non-finite (NaN/Inf) values detected in image volume!")
         if 3 in unique_labels or not set(unique_labels).issubset({0, 1, 2, 4}):
             print("  [WARNING] Unexpected label(s) detected in seg! Check if order=0 was used when resampling seg.")
 
@@ -79,8 +102,7 @@ def verify_and_visualize(
         # Plot Overlay (T1ce + Segmentation)
         ax_ov = axes[row_idx, 5]
         ax_ov.imshow(t1ce_slice, cmap="gray")
-        masked_seg = np.ma.masked_where(slice_seg == 0, slice_seg)
-        ax_ov.imshow(masked_seg, cmap=cmap_seg, norm=norm_seg, alpha=0.55, interpolation="nearest")
+        ax_ov.imshow(slice_seg, cmap=cmap_overlay, norm=norm_seg, interpolation="nearest")
         ax_ov.set_title("T1ce + Seg Overlay\n(Red=1, Grn=2, Yel=4)", fontsize=9)
         ax_ov.axis("off")
 
