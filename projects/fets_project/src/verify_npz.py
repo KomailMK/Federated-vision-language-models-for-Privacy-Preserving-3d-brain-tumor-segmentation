@@ -1,6 +1,7 @@
+import argparse
 import random
 from pathlib import Path
-from typing import Union
+from typing import Optional, Union
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -13,10 +14,55 @@ SEQUENCES = ("T1", "T1ce", "T2", "FLAIR")
 SEG_COLORS = ("black", "#e41a1c", "#4daf4a", "#377eb8", "#ffff33")
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="Verify and visualize preprocessed 3D BraTS/FeTS .npz volumes."
+    )
+    parser.add_argument(
+        "--preproc-dir",
+        type=Path,
+        default=DEFAULT_PREPROC_DIR,
+        help="Directory containing preprocessed .npz files.",
+    )
+    parser.add_argument(
+        "--num-samples",
+        type=int,
+        default=4,
+        help="Number of random .npz cases to inspect and plot.",
+    )
+    parser.add_argument(
+        "--save-path",
+        type=Path,
+        default=DEFAULT_SAVE_PATH,
+        help="Output path for the verification PNG figure.",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Optional random seed for reproducible case sampling.",
+    )
+    parser.add_argument(
+        "--dpi",
+        type=int,
+        default=150,
+        help="Output figure DPI.",
+    )
+    parser.add_argument(
+        "--no-show",
+        action="store_true",
+        help="Save verification figure without opening an interactive window.",
+    )
+    return parser.parse_args()
+
+
 def verify_and_visualize(
     preproc_dir: Union[str, Path] = DEFAULT_PREPROC_DIR,
     num_samples: int = 4,
     save_path: Union[str, Path] = DEFAULT_SAVE_PATH,
+    seed: Optional[int] = None,
+    dpi: int = 150,
+    show: bool = True,
 ) -> None:
     if num_samples <= 0:
         raise ValueError(f"num_samples must be positive, got {num_samples}")
@@ -33,7 +79,8 @@ def verify_and_visualize(
         return
 
     print(f"Found {len(npz_files)} preprocessed .npz files.")
-    sample_files = random.sample(npz_files, min(num_samples, len(npz_files)))
+    rng = random.Random(seed) if seed is not None else random
+    sample_files = rng.sample(npz_files, min(num_samples, len(npz_files)))
 
     # Discrete colormaps for BraTS/FeTS labels: 0=Bg, 1=NCR/NET (Red), 2=ED (Green), 4=ET (Yellow)
     cmap_seg = ListedColormap(SEG_COLORS)
@@ -108,11 +155,20 @@ def verify_and_visualize(
 
     save_path.parent.mkdir(parents=True, exist_ok=True)
     fig.tight_layout()
-    fig.savefig(save_path, dpi=150, bbox_inches="tight")
+    fig.savefig(save_path, dpi=dpi, bbox_inches="tight")
     print(f"\nSaved verification figure to: {save_path.resolve()}")
-    plt.show()
+    if show:
+        plt.show()
     plt.close(fig)
 
 
 if __name__ == "__main__":
-    verify_and_visualize()
+    args = parse_args()
+    verify_and_visualize(
+        preproc_dir=args.preproc_dir,
+        num_samples=args.num_samples,
+        save_path=args.save_path,
+        seed=args.seed,
+        dpi=args.dpi,
+        show=not args.no_show,
+    )
