@@ -1,22 +1,14 @@
-# src/eval_metrics.py
 from typing import Dict, Iterable, Tuple, Union
-
 import numpy as np
 import torch
 from monai.metrics import compute_hausdorff_distance
-
 ArrayLike = Union[np.ndarray, torch.Tensor]
 ClassSpec = Union[int, np.integer, Iterable[int]]
-
 EMPTY_MASK_HD95_PENALTY = 373.13
-
-
 def _to_numpy(arr: ArrayLike) -> np.ndarray:
     if isinstance(arr, torch.Tensor):
         return arr.detach().cpu().numpy()
     return np.asarray(arr)
-
-
 def _mask_for_classes(arr: np.ndarray, class_id: ClassSpec) -> np.ndarray:
     if isinstance(class_id, (int, np.integer)):
         return arr == class_id
