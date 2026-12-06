@@ -1,5 +1,5 @@
 # src/eval_metrics.py
-from typing import Iterable, Tuple, Union
+from typing import Dict, Iterable, Tuple, Union
 
 import numpy as np
 import torch
@@ -87,3 +87,57 @@ def hausdorff95(
     """Compute 95th-percentile Hausdorff distance for a class ID or group of class IDs."""
     p_mask, t_mask = _extract_binary_masks(pred, target, class_id)
     return _hd95_from_masks(p_mask, t_mask, percentile=percentile, penalty=penalty)
+
+
+def compute_brats_metrics(
+    pred: ArrayLike,
+    target: ArrayLike,
+    compute_hd95: bool = True,
+    penalty: float = EMPTY_MASK_HD95_PENALTY,
+) -> Dict[str, float]:
+    """
+    Compute BraTS/FeTS composite subregion metrics (WT, TC, ET, and Mean Dice)
+    supporting both raw BraTS label 4 and remapped label 3 for Enhancing Tumor.
+    """
+    p_arr = _to_numpy(pred)
+    t_arr = _to_numpy(target)
+    if p_arr.shape != t_arr.shape:
+        raise ValueError(f"Shape mismatch: pred {p_arr.shape} vs target {t_arr.shape}.")
+
+    p_et = (p_arr == 3) | (p_arr == 4)
+    t_et = (t_arr == 3) | (t_arr == 4)
+    subregions = (
+        ("Whole", p_arr > 0, t_arr > 0),
+        ("Core", p_et | (p_arr == 1), t_et | (t_arr == 1)),
+        ("Enh", p_et, t_et),
+    )
+
+    results: Dict[str, float] = {}
+    for name, p_mask, t_mask in subregions:
+        results[f"Dice_{name}"] = _dice_from_masks(p_mask, t_mask)
+        if compute_hd95:
+            results[f"HD95_{name}"] = _hd95_from_masks(p_mask, t_mask, penalty=penalty)
+
+    results["Dice_Mean"] = (
+        results["Dice_Whole"] + results["Dice_Core"] + results["Dice_Enh"]
+    ) / 3.0
+    return results
+
+
+if __name__ == "__main__":
+    a = np.zeros((16, 16, 16), dtype=np.uint8)
+    b = np.zeros((16, 16, 16), dtype=np.uint8)
+    assert dice_score(a, b, 1) == 1.0 and hausdorff95(a, b, 1) == 0.0
+
+    a[4:10, 4:10, 4:10] = 2
+    a[5:9, 5:9, 5:9] = 1
+    a[6:8, 6:8, 6:8] = 4
+    assert dice_score(a, b, 4) == 0.0 and hausdorff95(a, b, 4) == EMPTY_MASK_HD95_PENALTY
+    assert dice_score(a, a, 4) == 1.0 and hausdorff95(a, a, 4) == 0.0
+
+    b[4:10, 4:10, 4:10] = 2
+    b[5:9, 5:9, 5:9] = 1
+    b[7:9, 7:9, 7:9] = 4
+    metrics = compute_brats_metrics(torch.from_numpy(a), torch.from_numpy(b))
+    assert 0.0 < metrics["Dice_Enh"] < 1.0 and metrics["HD95_Enh"] > 0.0
+    print("[Self-Check OK] eval_metrics:", {k: round(v, 4) for k, v in metrics.items()})
