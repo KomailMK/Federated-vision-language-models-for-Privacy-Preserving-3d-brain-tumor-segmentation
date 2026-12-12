@@ -1,4 +1,3 @@
-import copy
 import json
 import random
 import sys
@@ -88,7 +87,15 @@ def main():
 
     global_model = make_segresnet(device)
     adapter = SpectralVLMAdapter().to(device)
-    trainable_adap_params = sum(p.numel() for p in adapter.parameters() if p.requires_grad)
+    m_loc = make_segresnet(device)
+    a_loc = SpectralVLMAdapter().to(device)
+    a_loc.load_state_dict(adapter.state_dict())
+
+    adapter_trainable = [(k, p) for k, p in adapter.named_parameters() if p.requires_grad]
+    a_loc_trainable = [(k, p) for k, p in a_loc.named_parameters() if p.requires_grad]
+    loc_params = list(m_loc.parameters()) + [p for _, p in a_loc_trainable]
+
+    trainable_adap_params = sum(p.numel() for _, p in adapter_trainable)
     print(f"[A10 SpectralAdapter] Trainable adapter params: {trainable_adap_params} ({trainable_adap_params*4/1024:.2f} KB FP32)")
 
     crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
@@ -99,13 +106,16 @@ def main():
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
         local_models, local_tr_adap, weights = [], [], []
+        global_sd = global_model.state_dict()
         t0 = time.time()
 
         for cid in selected:
-            m_loc = copy.deepcopy(global_model)
-            a_loc = copy.deepcopy(adapter)
+            m_loc.load_state_dict(global_sd)
+            with torch.no_grad():
+                for (_, p_loc), (_, p_glob) in zip(a_loc_trainable, adapter_trainable):
+                    p_loc.copy_(p_glob)
             m_loc.train(); a_loc.train()
-            opt = optim.AdamW(list(m_loc.parameters()) + [p for p in a_loc.parameters() if p.requires_grad], lr=LR, weight_decay=1e-5)
+            opt = optim.AdamW(loc_params, lr=LR, weight_decay=1e-5)
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
             loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
 
@@ -125,26 +135,24 @@ def main():
                     scaler.step(opt)
                     scaler.update()
 
-            local_models.append({k: v.detach().cpu().clone() for k, v in m_loc.state_dict().items()})
+            local_models.append({k: v.detach().to("cpu", copy=True) for k, v in m_loc.state_dict().items()})
             # Transmit ONLY trainable spectral vectors & biases (1,664 floats = 6.5 KB!)
-            local_tr_adap.append({k: v.detach().cpu().clone() for k, v in a_loc.named_parameters() if v.requires_grad})
+            local_tr_adap.append({k: p.detach().to("cpu", copy=True) for k, p in a_loc_trainable})
             weights.append(len(env["mapping"][cid]))
-            if use_amp:
-                torch.cuda.empty_cache()
 
         global_model.load_state_dict(weighted_fedavg(local_models, weights))
         agg_adap_params = weighted_fedavg(local_tr_adap, weights)
         with torch.no_grad():
-            for name_p, param in adapter.named_parameters():
-                if name_p in agg_adap_params:
-                    param.copy_(agg_adap_params[name_p].to(device))
+            for name_p, param in adapter_trainable:
+                param.copy_(agg_adap_params[name_p], non_blocking=use_amp)
 
         val_sum = evaluate_global(global_model, env["val_fast_loader"], device, compute_hd95=False)
         cur_md = float(np.mean([val_sum["whole"][0], val_sum["core"][0], val_sum["enh"][0]]))
-        torch.save(global_model.state_dict(), out_dir / "models" / f"global_round_{rnd}.pth")
+        new_global_sd = global_model.state_dict()
+        torch.save(new_global_sd, out_dir / "models" / f"global_round_{rnd}.pth")
         if cur_md > best_mean_dice:
             best_mean_dice = cur_md
-            torch.save(global_model.state_dict(), out_dir / "models" / "best_global_model.pth")
+            torch.save(new_global_sd, out_dir / "models" / "best_global_model.pth")
             torch.save(adapter.state_dict(), out_dir / "models" / "best_spectral_adapter.pth")
 
         with torch.no_grad():
