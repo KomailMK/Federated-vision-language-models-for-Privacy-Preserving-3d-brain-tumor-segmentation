@@ -98,10 +98,18 @@ def main():
     trainable_adap_params = sum(p.numel() for _, p in adapter_trainable)
     print(f"[A10 SpectralAdapter] Trainable adapter params: {trainable_adap_params} ({trainable_adap_params*4/1024:.2f} KB FP32)")
 
-    crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
     client_ids = list(env["mapping"].keys())
+    preproc_str = str(env["preproc_dir"])
+    client_loaders = {
+        cid: DataLoader(
+            BraTSPreprocDataset(env["mapping"][cid], preproc_str, env["emb_map"]),
+            batch_size=1, shuffle=True, pin_memory=use_amp,
+        )
+        for cid in client_ids
+    }
     best_mean_dice = -1.0
     logs = []
+
 
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
@@ -119,21 +127,22 @@ def main():
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
             loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
 
+            loader = client_loaders[cid]
             for _ in range(LOCAL_EPOCHS):
                 for batch in loader:
-                    x = batch["image"].to(device).float()
-                    y = format_target_mask(batch["seg"].to(device))
-                    t_vec = F.normalize(batch["text_emb"].to(device).float(), dim=1)
+                    x = batch["image"].to(device, dtype=torch.float32, non_blocking=use_amp)
+                    y = format_target_mask(batch["seg"].to(device, non_blocking=use_amp))
+                    t_vec = batch["text_emb"].to(device, dtype=torch.float32, non_blocking=use_amp)
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", enabled=use_amp):
                         logits, bottleneck = forward_segresnet_with_bottleneck(m_loc, x)
                         seg_loss = crit_seg(logits, y)
-                        v_img = F.normalize(a_loc(bottleneck).float(), dim=1)
-                        vlm_loss = 1.0 - (v_img * t_vec).sum(dim=1).mean()
+                        vlm_loss = 1.0 - F.cosine_similarity(a_loc(bottleneck).float(), t_vec, dim=1, eps=1e-12).mean()
                         loss = seg_loss + VLM_LAMBDA * vlm_loss
                     scaler.scale(loss).backward()
                     scaler.step(opt)
                     scaler.update()
+
 
             local_models.append({k: v.detach().to("cpu", copy=True) for k, v in m_loc.state_dict().items()})
             # Transmit ONLY trainable spectral vectors & biases (1,664 floats = 6.5 KB!)
