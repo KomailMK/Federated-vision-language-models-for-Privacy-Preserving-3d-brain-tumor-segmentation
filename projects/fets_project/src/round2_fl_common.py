@@ -1,11 +1,3 @@
-# src/round2_fl_common.py
-"""
-Shared Federated Learning harness for Round-2 GPU Ablations (A9-A14).
-Reuses the exact FeTS 2022 80/20 client-stratified split (N_train=1,005, N_val=246, N_fast=38),
-deterministic MONAI .npz loader, mixed-precision AMP setup, and paired Wilcoxon + 95% CI evaluator
-so every new ablation (A9-A14) is strictly like-for-like against Vision Baseline, A2, A3, and A5.
-"""
-
 import json
 import random
 import sys
