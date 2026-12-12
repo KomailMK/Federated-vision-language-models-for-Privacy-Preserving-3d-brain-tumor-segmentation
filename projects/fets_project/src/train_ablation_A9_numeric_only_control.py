@@ -1,4 +1,3 @@
-import copy
 import json
 import random
 import sys
@@ -88,8 +87,11 @@ def main():
     num_targets = extract_standardized_numeric_targets(PROJECT_ROOT / "data_preproc", out_dir / "A9_numeric_targets_7d.json")
     env = load_fets_env(proj_dim=NUMERIC_DIM, custom_emb_dict=num_targets)
 
-    global_model = make_segresnet(device)
+        global_model = make_segresnet(device)
     num_head = NumericMorphologyHead().to(device)
+    m_loc = make_segresnet(device)
+    h_loc = NumericMorphologyHead().to(device)
+    loc_params = list(m_loc.parameters()) + list(h_loc.parameters())
     crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
 
     client_ids = list(env["mapping"].keys())
@@ -99,13 +101,15 @@ def main():
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
         local_models, local_heads, weights = [], [], []
+        global_sd = global_model.state_dict()
+        head_sd = num_head.state_dict()
         t0 = time.time()
 
         for cid in selected:
-            m_loc = copy.deepcopy(global_model)
-            h_loc = copy.deepcopy(num_head)
+            m_loc.load_state_dict(global_sd)
+            h_loc.load_state_dict(head_sd)
             m_loc.train(); h_loc.train()
-            opt = optim.AdamW(list(m_loc.parameters()) + list(h_loc.parameters()), lr=LR, weight_decay=1e-5)
+            opt = optim.AdamW(loc_params, lr=LR, weight_decay=1e-5)
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
             loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
 
@@ -127,21 +131,20 @@ def main():
                     scaler.step(opt)
                     scaler.update()
 
-            local_models.append({k: v.detach().cpu().clone() for k, v in m_loc.state_dict().items()})
-            local_heads.append({k: v.detach().cpu().clone() for k, v in h_loc.state_dict().items()})
+            local_models.append({k: v.detach().to("cpu", copy=True) for k, v in m_loc.state_dict().items()})
+            local_heads.append({k: v.detach().to("cpu", copy=True) for k, v in h_loc.state_dict().items()})
             weights.append(len(env["mapping"][cid]))
-            if use_amp:
-                torch.cuda.empty_cache()
 
         global_model.load_state_dict(weighted_fedavg(local_models, weights))
         num_head.load_state_dict(weighted_fedavg(local_heads, weights))
 
         val_sum = evaluate_global(global_model, env["val_fast_loader"], device, compute_hd95=False)
-        cur_md = float(np.mean([val_sum["whole"][0], val_sum["core"][0], val_sum["enh"][0]]))
-        torch.save(global_model.state_dict(), out_dir / "models" / f"global_round_{rnd}.pth")
+        cur_md = float((val_sum["whole"][0] + val_sum["core"][0] + val_sum["enh"][0]) / 3.0)
+        new_global_sd = global_model.state_dict()
+        torch.save(new_global_sd, out_dir / "models" / f"global_round_{rnd}.pth")
         if cur_md > best_mean_dice:
             best_mean_dice = cur_md
-            torch.save(global_model.state_dict(), out_dir / "models" / "best_global_model.pth")
+            torch.save(new_global_sd, out_dir / "models" / "best_global_model.pth")
             torch.save(num_head.state_dict(), out_dir / "models" / "best_numeric_head.pth")
 
         logs.append({"round": rnd, "selected": [str(c) for c in selected], "val": val_sum, "mean_dice": round(cur_md, 4), "best_mean_dice": round(best_mean_dice, 4), "time_s": round(time.time() - t0, 2)})
