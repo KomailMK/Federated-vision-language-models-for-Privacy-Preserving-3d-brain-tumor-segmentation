@@ -95,8 +95,17 @@ def main():
     crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
 
     client_ids = list(env["mapping"].keys())
+    preproc_str = str(env["preproc_dir"])
+    client_loaders = {
+        cid: DataLoader(
+            BraTSPreprocDataset(env["mapping"][cid], preproc_str, env["emb_map"]),
+            batch_size=1, shuffle=True, pin_memory=use_amp,
+        )
+        for cid in client_ids
+    }
     best_mean_dice = -1.0
     logs = []
+
 
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
@@ -113,23 +122,26 @@ def main():
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
             loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
 
+            loader = client_loaders[cid]
+
             for _ in range(LOCAL_EPOCHS):
                 for batch in loader:
-                    x = batch["image"].to(device).float()
-                    y = format_target_mask(batch["seg"].to(device))
-                    target_num = batch["text_emb"].to(device).float()
+                    x = batch["image"].to(device, dtype=torch.float32, non_blocking=use_amp)
+                    y = format_target_mask(batch["seg"].to(device, non_blocking=use_amp))
+                    target_num = batch["text_emb"].to(device, dtype=torch.float32, non_blocking=use_amp)
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", enabled=use_amp):
                         logits, bottleneck = forward_segresnet_with_bottleneck(m_loc, x)
                         seg_loss = crit_seg(logits, y)
                         pred_num = h_loc(bottleneck).float()
                         aux_loss = F.smooth_l1_loss(pred_num, target_num) + (
-                            1.0 - (F.normalize(pred_num, dim=1) * F.normalize(target_num, dim=1)).sum(dim=1).mean()
+                            1.0 - F.cosine_similarity(pred_num, target_num, dim=1, eps=1e-12).mean()
                         ) * 0.5
                         loss = seg_loss + AUX_LAMBDA * aux_loss
                     scaler.scale(loss).backward()
                     scaler.step(opt)
                     scaler.update()
+
 
             local_models.append({k: v.detach().to("cpu", copy=True) for k, v in m_loc.state_dict().items()})
             local_heads.append({k: v.detach().to("cpu", copy=True) for k, v in h_loc.state_dict().items()})
