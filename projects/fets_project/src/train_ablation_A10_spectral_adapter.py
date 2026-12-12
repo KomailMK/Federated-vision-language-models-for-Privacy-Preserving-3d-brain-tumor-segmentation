@@ -68,10 +68,13 @@ class SpectralVLMAdapter(nn.Module):
 
     def forward(self, z):
         x = self.pool(z).flatten(1)
-        w1, w2 = self.effective_weights()
-        h = F.relu(F.linear(x, w1, self.b1), inplace=True)
-        out = F.linear(h, w2, self.b2)
+        s1 = 0.25 + F.softplus(self.raw_s1)
+        s2 = 0.25 + F.softplus(self.raw_s2)
+        h = F.linear(F.linear(x, self.vh1) * s1, self.u1, self.b1)
+        h = F.relu(h, inplace=True)
+        out = F.linear(F.linear(h, self.vh2) * s2, self.u2, self.b2)
         return F.normalize(out, dim=1)
+
 
 
 def main():
