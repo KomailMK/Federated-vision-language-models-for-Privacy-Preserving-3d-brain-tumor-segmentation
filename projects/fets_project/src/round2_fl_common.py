@@ -6,7 +6,6 @@ deterministic MONAI .npz loader, mixed-precision AMP setup, and paired Wilcoxon 
 so every new ablation (A9-A14) is strictly like-for-like against Vision Baseline, A2, A3, and A5.
 """
 
-import copy
 import json
 import random
 import sys
@@ -16,7 +15,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
-import torch.nn as nn
 from torch.utils.data import DataLoader
 from scipy.stats import wilcoxon
 
@@ -24,7 +22,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from monai.losses import DiceCELoss
 from monai.networks.nets import SegResNet
 from src.dataset import BraTSPreprocDataset
 from src.eval_metrics import dice_score, hausdorff95
@@ -116,15 +113,22 @@ def format_target_mask(y):
     return y
 
 
+@torch.no_grad()
 def weighted_fedavg(state_dicts, weights):
     total = float(sum(weights))
-    agg = copy.deepcopy(state_dicts[0])
-    for k in agg.keys():
-        if agg[k].is_floating_point():
-            agg[k] = state_dicts[0][k] * (weights[0] / total)
+    norm_weights = [w / total for w in weights]
+    first = state_dicts[0]
+    agg = {}
+    for k, v0 in first.items():
+        if v0.is_floating_point():
+            acc = v0.mul(norm_weights[0])
             for i in range(1, len(state_dicts)):
-                agg[k] += state_dicts[i][k] * (weights[i] / total)
+                acc.add_(state_dicts[i][k], alpha=norm_weights[i])
+            agg[k] = acc
+        else:
+            agg[k] = v0.clone()
     return agg
+
 
 
 @torch.no_grad()
