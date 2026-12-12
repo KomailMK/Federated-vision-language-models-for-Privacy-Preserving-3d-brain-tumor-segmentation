@@ -1,3 +1,16 @@
+# src/train_ablation_A10_spectral_adapter.py
+"""
+Ablation A10: Trainable Spectral Adapter PEFT Baseline (W = U diag(s) V^T)
+Addresses Round-2 Reviewer Question 8, Weakness 4, & Related Work (Spectral Adapter / LoRA):
+- Tests whether spectral/orthogonal Parameter-Efficient Fine-Tuning (PEFT) can mitigate
+  adapter rank collapse WITHOUT freezing the entire projection!
+- Freezes QR semi-orthogonal singular vector bases (U_1, V_1, U_2, V_2) as non-trainable buffers
+  and learns ONLY positive singular value spectra s_1 in R^128, s_2 in R^512 (parameterized via
+  softplus around 1.0 so sigma_min > 0 is guaranteed!) plus biases b_1, b_2.
+- Transmits only 1,664 floats (6.5 KB/direction vs. 1.31 MB in full adapter — 99.5% bandwidth reduction!).
+- Also supports `--lora` flag for rank-8 LoRA adapter comparison. Saves to experiments/A10/.
+"""
+
 import copy
 import json
 import random
@@ -68,10 +81,9 @@ class SpectralVLMAdapter(nn.Module):
 
     def forward(self, z):
         x = self.pool(z).flatten(1)
-        s1 = 0.25 + F.softplus(self.raw_s1)
-        s2 = 0.25 + F.softplus(self.raw_s2)
-        h = F.relu(F.linear(F.linear(x, self.vh1) * s1, self.u1, self.b1), inplace=True)
-        out = F.linear(F.linear(h, self.vh2) * s2, self.u2, self.b2)
+        w1, w2 = self.effective_weights()
+        h = F.relu(F.linear(x, w1, self.b1), inplace=True)
+        out = F.linear(h, w2, self.b2)
         return F.normalize(out, dim=1)
 
 
@@ -86,68 +98,56 @@ def main():
 
     global_model = make_segresnet(device)
     adapter = SpectralVLMAdapter().to(device)
-    m_loc = copy.deepcopy(global_model)
-    a_loc = copy.deepcopy(adapter)
-    adapter_trainable = [p for p in adapter.parameters() if p.requires_grad]
-    a_loc_trainable = [p for p in a_loc.parameters() if p.requires_grad]
-
-    trainable_adap_params = sum(p.numel() for p in adapter_trainable)
+    trainable_adap_params = sum(p.numel() for p in adapter.parameters() if p.requires_grad)
     print(f"[A10 SpectralAdapter] Trainable adapter params: {trainable_adap_params} ({trainable_adap_params*4/1024:.2f} KB FP32)")
 
     crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
     client_ids = list(env["mapping"].keys())
-    client_datasets = {
-        cid: BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"])
-        for cid in client_ids
-    }
     best_mean_dice = -1.0
     logs = []
 
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
         local_models, local_tr_adap, weights = [], [], []
-        global_sd = global_model.state_dict()
         t0 = time.time()
 
         for cid in selected:
-            m_loc.load_state_dict(global_sd)
-            with torch.no_grad():
-                for p_loc, p_glob in zip(a_loc_trainable, adapter_trainable):
-                    p_loc.copy_(p_glob)
-            m_loc.train()
-            a_loc.train()
-            opt = optim.AdamW(list(m_loc.parameters()) + a_loc_trainable, lr=LR, weight_decay=1e-5)
+            m_loc = copy.deepcopy(global_model)
+            a_loc = copy.deepcopy(adapter)
+            m_loc.train(); a_loc.train()
+            opt = optim.AdamW(list(m_loc.parameters()) + [p for p in a_loc.parameters() if p.requires_grad], lr=LR, weight_decay=1e-5)
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
-            loader = DataLoader(client_datasets[cid], batch_size=1, shuffle=True, pin_memory=use_amp)
+            loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
 
             for _ in range(LOCAL_EPOCHS):
                 for batch in loader:
-                    x = batch["image"].to(device, dtype=torch.float32, non_blocking=use_amp)
-                    y = format_target_mask(batch["seg"].to(device, non_blocking=use_amp))
-                    t_vec = batch["text_emb"].to(device, dtype=torch.float32, non_blocking=use_amp)
+                    x = batch["image"].to(device).float()
+                    y = format_target_mask(batch["seg"].to(device))
+                    t_vec = F.normalize(batch["text_emb"].to(device).float(), dim=1)
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", enabled=use_amp):
                         logits, bottleneck = forward_segresnet_with_bottleneck(m_loc, x)
                         seg_loss = crit_seg(logits, y)
-                        v_img = a_loc(bottleneck).float()
-                        vlm_loss = 1.0 - F.cosine_similarity(v_img, t_vec, dim=1).mean()
+                        v_img = F.normalize(a_loc(bottleneck).float(), dim=1)
+                        vlm_loss = 1.0 - (v_img * t_vec).sum(dim=1).mean()
                         loss = seg_loss + VLM_LAMBDA * vlm_loss
                     scaler.scale(loss).backward()
                     scaler.step(opt)
                     scaler.update()
 
-            local_models.append({k: v.detach().to("cpu", copy=True) for k, v in m_loc.state_dict().items()})
+            local_models.append({k: v.detach().cpu().clone() for k, v in m_loc.state_dict().items()})
             # Transmit ONLY trainable spectral vectors & biases (1,664 floats = 6.5 KB!)
-            local_tr_adap.append({k: v.detach().to("cpu", copy=True) for k, v in a_loc.named_parameters() if v.requires_grad})
+            local_tr_adap.append({k: v.detach().cpu().clone() for k, v in a_loc.named_parameters() if v.requires_grad})
             weights.append(len(env["mapping"][cid]))
-            del opt
+            if use_amp:
+                torch.cuda.empty_cache()
 
         global_model.load_state_dict(weighted_fedavg(local_models, weights))
         agg_adap_params = weighted_fedavg(local_tr_adap, weights)
         with torch.no_grad():
             for name_p, param in adapter.named_parameters():
                 if name_p in agg_adap_params:
-                    param.copy_(agg_adap_params[name_p].to(device, non_blocking=use_amp))
+                    param.copy_(agg_adap_params[name_p].to(device))
 
         val_sum = evaluate_global(global_model, env["val_fast_loader"], device, compute_hd95=False)
         cur_md = float(np.mean([val_sum["whole"][0], val_sum["core"][0], val_sum["enh"][0]]))
@@ -159,20 +159,11 @@ def main():
 
         with torch.no_grad():
             w1_e, w2_e = adapter.effective_weights()
-            sv = torch.linalg.svdvals((w2_e @ w1_e).float())
-            sr = float(((sv ** 2).sum() / (sv[0] ** 2)).item())
-            cond = float((sv[0] / sv[-1]).item())
+            sv = torch.linalg.svdvals((w2_e @ w1_e).float()).cpu().numpy()
+            sr = float(np.sum(sv ** 2) / (sv[0] ** 2))
+            cond = float(sv[0] / sv[-1])
 
-        logs.append({
-            "round": rnd,
-            "selected": [str(c) for c in selected],
-            "val": val_sum,
-            "mean_dice": round(cur_md, 4),
-            "best_mean_dice": round(best_mean_dice, 4),
-            "stable_rank": round(sr, 2),
-            "cond_num": round(cond, 2),
-            "time_s": round(time.time() - t0, 2),
-        })
+        logs.append({"round": rnd, "selected": [str(c) for c in selected], "val": val_sum, "mean_dice": round(cur_md, 4), "best_mean_dice": round(best_mean_dice, 4), "stable_rank": round(sr, 2), "cond_num": round(cond, 2), "time_s": round(time.time() - t0, 2)})
         with open(out_dir / "train_logs_spectral.json", "w") as f:
             json.dump(logs, f, indent=2)
         print(f"[A10 SpectralAdapter] Round {rnd+1:02d}/{ROUNDS} | Fast38={cur_md:.4f} | sr={sr:.1f}/128 (κ={cond:.2f})")
