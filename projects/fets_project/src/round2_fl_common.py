@@ -27,6 +27,13 @@ from src.dataset import BraTSPreprocDataset
 from src.eval_metrics import dice_score, hausdorff95
 
 
+def _normalize_stem(key_str: str) -> str:
+    base = key_str.rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
+    dot = base.rfind(".")
+    stem = base[:dot] if dot > 0 else base
+    return stem.replace(".nii", "")
+
+
 class SafeEmbDict(dict):
     def __init__(self, initial_data=None, dim=512):
         super().__init__()
@@ -36,16 +43,16 @@ class SafeEmbDict(dict):
                 vec = v.get("embedding", v.get("text_emb", v)) if isinstance(v, dict) else v
                 ks = str(k).strip()
                 self[ks] = vec
-                self[Path(ks).stem.replace(".nii", "")] = vec
+                self[_normalize_stem(ks)] = vec
 
     def __getitem__(self, key):
         ks = str(key).strip()
-        if ks in self:
-            return super().__getitem__(ks)
-        ck = Path(ks).stem.replace(".nii", "")
-        if ck in self:
-            return super().__getitem__(ck)
-        return self.default_vec
+        val = self.get(ks)
+        if val is not None:
+            return val
+        val = self.get(_normalize_stem(ks))
+        return val if val is not None else self.default_vec
+
 
 
 def set_all_seeds(seed: int):
@@ -183,12 +190,13 @@ def evaluate_global(model, loader, device, compute_hd95=False, case_list=None):
 def save_final_evaluation_and_comparisons(tag, out_dir, model, env, device):
     """Evaluates best_global_model.pth on all 246 unseen cases and compares against Vision Baseline, A2, A3, and DP-A5."""
     best_ckpt = out_dir / "models" / "best_global_model.pth"
-    model.load_state_dict(torch.load(best_ckpt, map_location=device))
+    model.load_state_dict(torch.load(best_ckpt, map_location=device, weights_only=True))
     final_dice, final_hd95, per_case_list = evaluate_global(
         model, env["val_full_loader"], device, compute_hd95=True, case_list=env["val_cases_full"]
     )
+    case_to_client = env["case_to_client"]
     for row in per_case_list:
-        row["Partition_ID"] = str(env["case_to_client"].get(row["Subject_ID"], "Unknown"))
+        row["Partition_ID"] = str(case_to_client.get(row["Subject_ID"], "Unknown"))
 
     df_new = pd.DataFrame(per_case_list).sort_values("Subject_ID").reset_index(drop=True)
     df_new.to_csv(out_dir / f"final_per_case_metrics_{tag}.csv", index=False)
@@ -202,6 +210,13 @@ def save_final_evaluation_and_comparisons(tag, out_dir, model, env, device):
         for reg in ["whole", "core", "enh"]
     ]).to_csv(out_dir / f"final_paper_summary_{tag}.csv", index=False)
 
+    subregions = [("WT", "Dice_Whole"), ("TC", "Dice_Core"), ("ET", "Dice_Enh"), ("Mean", "Dice_Mean")]
+    use_cols = ["Subject_ID"] + [col for _, col in subregions]
+    new_stats = {
+        col: (df_new[col].to_numpy(), f"{df_new[col].mean():.4f} ± {df_new[col].std():.4f}")
+        for _, col in subregions
+    }
+
     refs = [
         ("VisBase_L0", env["exp_dir"] / "run_lambda_0.0_ep_2" / "final_per_case_metrics.csv"),
         ("Trainable_A2", env["exp_dir"] / "run_lambda_0.1_ep_2" / "final_per_case_metrics.csv"),
@@ -212,16 +227,17 @@ def save_final_evaluation_and_comparisons(tag, out_dir, model, env, device):
     for ref_name, ref_csv in refs:
         if not ref_csv.exists():
             continue
-        df_ref = pd.read_csv(ref_csv).sort_values("Subject_ID").reset_index(drop=True)
-        for reg_lbl, col in [("WT", "Dice_Whole"), ("TC", "Dice_Core"), ("ET", "Dice_Enh"), ("Mean", "Dice_Mean")]:
-            diff = df_new[col].values - df_ref[col].values
-            _, p_val = wilcoxon(df_ref[col], df_new[col])
+        df_ref = pd.read_csv(ref_csv, usecols=use_cols).sort_values("Subject_ID").reset_index(drop=True)
+        for reg_lbl, col in subregions:
+            new_vals, new_summary = new_stats[col]
+            ref_vals = df_ref[col].to_numpy()
+            _, p_val = wilcoxon(ref_vals, new_vals)
             comp_rows.append({
                 "Comparison": f"{tag} vs {ref_name}",
                 "Subregion": reg_lbl,
-                "New_Dice_Mean_SD": f"{df_new[col].mean():.4f} ± {df_new[col].std():.4f}",
+                "New_Dice_Mean_SD": new_summary,
                 "Ref_Dice_Mean_SD": f"{df_ref[col].mean():.4f} ± {df_ref[col].std():.4f}",
-                "Paired_Delta": f"{np.mean(diff):+.4f}",
+                "Paired_Delta": f"{np.mean(new_vals - ref_vals):+.4f}",
                 "Wilcoxon_p": round(float(p_val), 6),
             })
     df_comp = pd.DataFrame(comp_rows)
