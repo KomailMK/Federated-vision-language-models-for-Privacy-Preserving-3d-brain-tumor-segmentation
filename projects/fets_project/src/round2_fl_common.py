@@ -70,13 +70,14 @@ def load_fets_env(proj_dim=512, custom_emb_dict=None):
         with open(src_dir / "text_embeddings.json", "r", encoding="utf-8") as f:
             emb_map = SafeEmbDict(json.load(f), dim=proj_dim)
 
+    pin_mem = torch.cuda.is_available()
     val_fast_loader = DataLoader(
         BraTSPreprocDataset(sp["val_cases_fast"], str(preproc_dir), emb_map),
-        batch_size=1, shuffle=False, num_workers=0,
+        batch_size=1, shuffle=False, num_workers=0, pin_memory=pin_mem,
     )
     val_full_loader = DataLoader(
         BraTSPreprocDataset(sp["val_cases_full"], str(preproc_dir), emb_map),
-        batch_size=1, shuffle=False, num_workers=0,
+        batch_size=1, shuffle=False, num_workers=0, pin_memory=pin_mem,
     )
     return {
         "preproc_dir": preproc_dir,
@@ -105,9 +106,9 @@ def forward_segresnet_with_bottleneck(model, x):
 
 
 def format_target_mask(y):
-    y = y.long()
+    y = y.to(dtype=torch.long)
     y[y == 4] = 3
-    y = torch.clamp(y, min=0, max=3)
+    y.clamp_(min=0, max=3)
     if y.ndim == 4:
         y = y.unsqueeze(1)
     return y
@@ -131,20 +132,20 @@ def weighted_fedavg(state_dicts, weights):
 
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def evaluate_global(model, loader, device, compute_hd95=False, case_list=None):
     model.eval()
+    non_blocking = str(device).startswith("cuda")
     dices = {"whole": [], "core": [], "enh": []}
-    hd95s = {"whole": [], "core": [], "enh": []}
-    per_case_records = []
+    hd95s = {"whole": [], "core": [], "enh": []} if compute_hd95 else None
+    per_case_records = [] if compute_hd95 else None
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         for idx, batch in enumerate(loader):
-            x = batch["image"].to(device).float()
-            y = batch["seg"].to(device).long()
+            x = batch["image"].to(device, dtype=torch.float32, non_blocking=non_blocking)
             pred = model(x).argmax(dim=1).cpu().numpy()[0]
-            gt = y.cpu().numpy()[0]
+            gt = batch["seg"][0].to(dtype=torch.long).numpy()
             pred[pred == 3] = 4
 
             d_w = dice_score(pred, gt, class_id=1)
@@ -154,13 +155,6 @@ def evaluate_global(model, loader, device, compute_hd95=False, case_list=None):
             dices["core"].append(d_c)
             dices["enh"].append(d_e)
 
-            rec = {
-                "Subject_ID": case_list[idx] if case_list else f"case_{idx}",
-                "Dice_Whole": round(d_w, 4),
-                "Dice_Core": round(d_c, 4),
-                "Dice_Enh": round(d_e, 4),
-                "Dice_Mean": round(float(np.mean([d_w, d_c, d_e])), 4),
-            }
             if compute_hd95:
                 h_w = hausdorff95(pred, gt, class_id=1)
                 h_c = hausdorff95(pred, gt, class_id=2)
@@ -168,12 +162,16 @@ def evaluate_global(model, loader, device, compute_hd95=False, case_list=None):
                 hd95s["whole"].append(h_w)
                 hd95s["core"].append(h_c)
                 hd95s["enh"].append(h_e)
-                rec.update({
+                per_case_records.append({
+                    "Subject_ID": case_list[idx] if case_list else f"case_{idx}",
+                    "Dice_Whole": round(d_w, 4),
+                    "Dice_Core": round(d_c, 4),
+                    "Dice_Enh": round(d_e, 4),
+                    "Dice_Mean": round(float((d_w + d_c + d_e) / 3.0), 4),
                     "HD95_Whole": round(h_w, 2),
                     "HD95_Core": round(h_c, 2),
                     "HD95_Enh": round(h_e, 2),
                 })
-            per_case_records.append(rec)
 
     summary = {k: (float(np.mean(v)), float(np.std(v))) for k, v in dices.items()}
     if compute_hd95:
