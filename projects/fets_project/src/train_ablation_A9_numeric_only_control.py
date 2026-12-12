@@ -52,18 +52,25 @@ def extract_standardized_numeric_targets(preproc_dir: Path, cache_path: Path):
     if cache_path.exists():
         with open(cache_path, "r") as f:
             return json.load(f)
-    raw = {}
+    keys, rows = [], []
     for npz_p in sorted(preproc_dir.glob("*.npz")):
-        seg = np.load(npz_p)["seg"]
-        v_wt = float(np.sum(seg > 0)) / 1000.0
-        v_tc = float(np.sum(np.isin(seg, [1, 3, 4]))) / 1000.0
-        v_et = float(np.sum(np.isin(seg, [3, 4]))) / 1000.0
-        v_ed = float(np.sum(seg == 2)) / 1000.0
-        coords = np.argwhere(seg > 0)
-        com = coords.mean(axis=0) if len(coords) > 0 else np.array([64.0, 64.0, 64.0])
-        raw[npz_p.stem] = [v_wt, v_tc, v_et, v_ed, float(com[0]), float(com[1]), float(com[2])]
-    keys = list(raw.keys())
-    mat = np.array([raw[k] for k in keys], dtype=np.float32)
+        with np.load(npz_p) as data:
+            seg = data["seg"]
+        nz = np.nonzero(seg > 0)
+        n_wt = nz[0].size
+        if n_wt > 0:
+            fg = seg[nz]
+            v_wt = n_wt / 1000.0
+            v_et = float(np.count_nonzero((fg == 3) | (fg == 4))) / 1000.0
+            v_tc = float(np.count_nonzero(fg == 1)) / 1000.0 + v_et
+            v_ed = float(np.count_nonzero(fg == 2)) / 1000.0
+            com0, com1, com2 = float(nz[0].mean()), float(nz[1].mean()), float(nz[2].mean())
+        else:
+            v_wt = v_tc = v_et = v_ed = 0.0
+            com0 = com1 = com2 = 64.0
+        keys.append(npz_p.stem)
+        rows.append((v_wt, v_tc, v_et, v_ed, com0, com1, com2))
+    mat = np.asarray(rows, dtype=np.float32)
     mat_std = (mat - mat.mean(axis=0, keepdims=True)) / (mat.std(axis=0, keepdims=True) + 1e-6)
     out = {k: mat_std[i].tolist() for i, k in enumerate(keys)}
     with open(cache_path, "w") as f:
