@@ -73,9 +73,18 @@ def main():
     crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
 
     client_ids = list(env["mapping"].keys())
+    preproc_str = str(env["preproc_dir"])
+    client_loaders = {
+        cid: DataLoader(
+            BraTSPreprocDataset(env["mapping"][cid], preproc_str, env["emb_map"]),
+            batch_size=1, shuffle=True, pin_memory=use_amp,
+        )
+        for cid in client_ids
+    }
     pid = FedPIDController(client_ids)
     best_mean_dice = -1.0
     logs = []
+
 
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
@@ -94,23 +103,32 @@ def main():
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
             loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
 
+            loader = client_loaders[cid]
+
             ep_losses = []
             for _ in range(LOCAL_EPOCHS):
                 for batch in loader:
-                    x = batch["image"].to(device).float()
-                    y = format_target_mask(batch["seg"].to(device))
+                    x = batch["image"].to(device, dtype=torch.float32, non_blocking=use_amp)
+                    y = format_target_mask(batch["seg"].to(device, non_blocking=use_amp))
+                    t_vec = (
+                        batch["text_emb"].to(device, dtype=torch.float32, non_blocking=use_amp)
+                        if a_loc is not None
+                        else None
+                    )
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", enabled=use_amp):
-                        logits, bottleneck = forward_segresnet_with_bottleneck(m_loc, x)
-                        loss = crit_seg(logits, y)
                         if a_loc is not None:
-                            v_img = F.normalize(a_loc(bottleneck).float(), dim=1)
-                            t_vec = F.normalize(batch["text_emb"].to(device).float(), dim=1)
-                            loss = loss + vlm_lambda * (1.0 - (v_img * t_vec).sum(dim=1).mean())
+                            logits, bottleneck = forward_segresnet_with_bottleneck(m_loc, x)
+                            loss = crit_seg(logits, y) + vlm_lambda * (
+                                1.0 - F.cosine_similarity(a_loc(bottleneck).float(), t_vec, dim=1, eps=1e-12).mean()
+                            )
+                        else:
+                            loss = crit_seg(m_loc(x), y)
                     scaler.scale(loss).backward()
                     scaler.step(opt)
                     scaler.update()
                     ep_losses.append(float(loss.detach().item()))
+
 
             local_models.append({k: v.detach().to("cpu", copy=True) for k, v in m_loc.state_dict().items()})
             if a_loc is not None:
