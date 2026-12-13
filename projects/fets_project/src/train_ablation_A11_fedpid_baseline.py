@@ -1,8 +1,9 @@
-import json
-import random
-import sys
-import time
+# src/train_ablation_A11_fedpid_baseline.py
+"""Ablation A11: FeTS 2024 FedPID aggregator baseline on 3D SegResNet (vision-only or --lambda_vlm 0.1)."""
+
+import json, random, sys, time
 from pathlib import Path
+
 import torch
 import torch.nn.functional as F
 import torch.optim as optim
@@ -21,20 +22,14 @@ from src.round2_fl_common import (
     set_all_seeds, weighted_fedavg,
 )
 
-ROUNDS = 50
-CLIENTS_PER_ROUND = 6
-LOCAL_EPOCHS = 2
-LR = 1e-4
-SEED = 42
-KP, KI, KD = 1.0, 0.10, 0.05  # PID gains for client loss-drift weighting
+ROUNDS, CLIENTS_PER_ROUND, LOCAL_EPOCHS, LR, SEED = 50, 6, 2, 1e-4, 42
+KP, KI, KD = 1.0, 0.10, 0.05
 
 
 def _parse_vlm_lambda(argv):
-    for i, arg in enumerate(argv):
-        if arg.startswith("--lambda_vlm="):
-            return float(arg.split("=", 1)[1])
-        if arg == "--lambda_vlm" and i + 1 < len(argv):
-            return float(argv[i + 1])
+    for i, a in enumerate(argv):
+        if a.startswith("--lambda_vlm="): return float(a.split("=", 1)[1])
+        if a == "--lambda_vlm" and i + 1 < len(argv): return float(argv[i + 1])
     return 0.0
 
 
@@ -48,27 +43,24 @@ class FedPIDController:
     def compute_weights(self, selected_cids, sample_counts, client_losses):
         inv_mean_l = 1.0 / (sum(client_losses) / len(client_losses) + 1e-8)
         kp, ki, kd = self.kp, self.ki, self.kd
-        integral = self.integral
-        prev_loss = self.prev_loss
+        integral, prev_loss = self.integral, self.prev_loss
         pid_scores = []
         for cid, n_k, l_k in zip(selected_cids, sample_counts, client_losses):
             c_str = str(cid)
-            err = l_k * inv_mean_l  # Normalized proportional cost
+            err = l_k * inv_mean_l
             integ = 0.8 * integral[c_str] + err
             integral[c_str] = integ
             prev = prev_loss[c_str]
             deriv = 0.0 if prev is None or prev <= l_k else (prev - l_k) * inv_mean_l
             prev_loss[c_str] = l_k
-            # Combine sample share with PID cost-reduction score (upweights high-error long-tail sites safely)
             u_k = max(0.1, kp * err + ki * integ + kd * deriv)
             pid_scores.append(float(n_k) * u_k)
         inv_total = 1.0 / sum(pid_scores)
         return [s * inv_total for s in pid_scores]
 
 
-
 def main():
-    vlm_lambda = _parse_vlm_lambda(sys.argv[1:])    
+    vlm_lambda = _parse_vlm_lambda(sys.argv[1:])
     device = "cuda" if torch.cuda.is_available() else "cpu"
     use_amp = device == "cuda"
     set_all_seeds(SEED)
@@ -98,7 +90,6 @@ def main():
     best_mean_dice = -1.0
     logs = []
 
-
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
         local_models, local_adaps, sample_counts, client_losses = [], [], [], []
@@ -114,8 +105,6 @@ def main():
                 a_loc.train()
             opt = optim.AdamW(loc_params, lr=LR, weight_decay=1e-5)
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
-            loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
-
             loader = client_loaders[cid]
 
             ep_loss_sum = torch.zeros((), device=device, dtype=torch.float32)
@@ -150,7 +139,6 @@ def main():
             sample_counts.append(len(env["mapping"][cid]))
             client_losses.append(ep_loss_sum.item() / max(1, n_steps))
 
-
         pid_weights = pid.compute_weights(selected, sample_counts, client_losses)
         global_model.load_state_dict(weighted_fedavg(local_models, pid_weights))
         if adapter is not None:
@@ -158,13 +146,11 @@ def main():
 
         val_sum = evaluate_global(global_model, env["val_fast_loader"], device, compute_hd95=False)
         cur_md = (val_sum["whole"][0] + val_sum["core"][0] + val_sum["enh"][0]) / 3.0
-
         new_global_sd = global_model.state_dict()
         torch.save(new_global_sd, out_dir / "models" / f"global_round_{rnd}.pth")
         if cur_md > best_mean_dice:
             best_mean_dice = cur_md
             torch.save(new_global_sd, out_dir / "models" / "best_global_model.pth")
-
 
         logs.append({"round": rnd, "selected": [str(c) for c in selected], "pid_weights": [round(w, 4) for w in pid_weights], "val": val_sum, "mean_dice": round(cur_md, 4), "best_mean_dice": round(best_mean_dice, 4), "time_s": round(time.time() - t0, 2)})
         with open(out_dir / "train_logs_fedpid.json", "w") as f:
