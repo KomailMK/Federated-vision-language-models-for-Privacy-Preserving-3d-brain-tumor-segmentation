@@ -1,12 +1,7 @@
-# src/train_ablation_A11_fedpid_baseline.py
-"""Ablation A11: FeTS 2024 FedPID aggregator baseline on 3D SegResNet (vision-only or --lambda_vlm 0.1)."""
-
 import json, random, sys, time
 from pathlib import Path
 
-import torch
-import torch.nn.functional as F
-import torch.optim as optim
+import torch, torch.nn.functional as F, torch.optim as optim
 from torch.utils.data import DataLoader
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -67,7 +62,8 @@ def main():
 
     sub_tag = "A11_fedpid_vlm" if use_vlm else "A11_fedpid"
     out_dir = PROJECT_ROOT / "experiments" / ("A11_vlm" if use_vlm else "A11")
-    (out_dir / "models").mkdir(parents=True, exist_ok=True)
+    models_dir, log_path = out_dir / "models", out_dir / "train_logs_fedpid.json"
+    models_dir.mkdir(parents=True, exist_ok=True)
     env = load_fets_env(proj_dim=512)
 
     global_model, m_loc = make_segresnet(device), make_segresnet(device)
@@ -87,8 +83,7 @@ def main():
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
         local_models, local_adaps, sample_counts, client_losses = [], [], [], []
-        global_sd, adap_sd = global_model.state_dict(), (adapter.state_dict() if adapter else None)
-        t0 = time.time()
+        global_sd, adap_sd, t0 = global_model.state_dict(), (adapter.state_dict() if adapter else None), time.time()
 
         for cid in selected:
             m_loc.load_state_dict(global_sd); m_loc.train()
@@ -122,16 +117,15 @@ def main():
         if adapter: adapter.load_state_dict(weighted_fedavg(local_adaps, pid_weights))
 
         val_sum = evaluate_global(global_model, env["val_fast_loader"], device, compute_hd95=False)
-        cur_md = (val_sum["whole"][0] + val_sum["core"][0] + val_sum["enh"][0]) / 3.0
-        new_global_sd = global_model.state_dict()
-        torch.save(new_global_sd, out_dir / "models" / f"global_round_{rnd}.pth")
+        cur_md = sum(val_sum[k][0] for k in ("whole", "core", "enh")) / 3.0
+        new_sd = global_model.state_dict()
+        torch.save(new_sd, models_dir / f"global_round_{rnd}.pth")
         if cur_md > best_mean_dice:
             best_mean_dice = cur_md
-            torch.save(new_global_sd, out_dir / "models" / "best_global_model.pth")
+            torch.save(new_sd, models_dir / "best_global_model.pth")
 
         logs.append({"round": rnd, "selected": [str(c) for c in selected], "pid_weights": [round(w, 4) for w in pid_weights], "val": val_sum, "mean_dice": round(cur_md, 4), "best_mean_dice": round(best_mean_dice, 4), "time_s": round(time.time() - t0, 2)})
-        with open(out_dir / "train_logs_fedpid.json", "w") as f:
-            json.dump(logs, f, indent=2)
+        log_path.write_text(json.dumps(logs, indent=2))
         print(f"[{sub_tag}] Round {rnd+1:02d}/{ROUNDS} | Fast38={cur_md:.4f} (Best={best_mean_dice:.4f})")
 
     save_final_evaluation_and_comparisons(sub_tag, out_dir, global_model, env, device)
@@ -139,8 +133,7 @@ def main():
 
 if __name__ == "__main__":
     if "--self-check" in sys.argv:
-        ctrl = FedPIDController(["1", "2", "3"])
-        w = ctrl.compute_weights(["1", "2", "3"], [400, 10, 10], [0.25, 0.60, 0.55])
+        w = FedPIDController(["1", "2", "3"]).compute_weights(["1", "2", "3"], [400, 10, 10], [0.25, 0.60, 0.55])
         assert abs(sum(w) - 1.0) < 1e-6 and all(x > 0 for x in w)
         print("[Self-Check OK] A11 FedPIDController weights:", [round(x, 4) for x in w])
     else:
