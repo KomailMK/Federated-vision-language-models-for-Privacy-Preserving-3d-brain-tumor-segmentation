@@ -31,6 +31,15 @@ SEED = 42
 KP, KI, KD = 1.0, 0.10, 0.05  # PID gains for client loss-drift weighting
 
 
+def _parse_vlm_lambda(argv):
+    for i, arg in enumerate(argv):
+        if arg.startswith("--lambda_vlm="):
+            return float(arg.split("=", 1)[1])
+        if arg == "--lambda_vlm" and i + 1 < len(argv):
+            return float(argv[i + 1])
+    return 0.0
+
+
 class FedPIDController:
     """Computes PID-modulated aggregation weights from per-client training loss trajectories."""
     def __init__(self, client_ids, kp=KP, ki=KI, kd=KD):
@@ -39,23 +48,29 @@ class FedPIDController:
         self.prev_loss = {str(c): None for c in client_ids}
 
     def compute_weights(self, selected_cids, sample_counts, client_losses):
-        mean_l = float(np.mean(client_losses)) + 1e-8
+        inv_mean_l = 1.0 / (sum(client_losses) / len(client_losses) + 1e-8)
+        kp, ki, kd = self.kp, self.ki, self.kd
+        integral = self.integral
+        prev_loss = self.prev_loss
         pid_scores = []
         for cid, n_k, l_k in zip(selected_cids, sample_counts, client_losses):
             c_str = str(cid)
-            err = l_k / mean_l  # Normalized proportional cost
-            self.integral[c_str] = 0.8 * self.integral[c_str] + err
-            deriv = 0.0 if self.prev_loss[c_str] is None else max(0.0, (self.prev_loss[c_str] - l_k) / mean_l)
-            self.prev_loss[c_str] = l_k
+            err = l_k * inv_mean_l  # Normalized proportional cost
+            integ = 0.8 * integral[c_str] + err
+            integral[c_str] = integ
+            prev = prev_loss[c_str]
+            deriv = 0.0 if prev is None or prev <= l_k else (prev - l_k) * inv_mean_l
+            prev_loss[c_str] = l_k
             # Combine sample share with PID cost-reduction score (upweights high-error long-tail sites safely)
-            u_k = max(0.1, self.kp * err + self.ki * self.integral[c_str] + self.kd * deriv)
+            u_k = max(0.1, kp * err + ki * integ + kd * deriv)
             pid_scores.append(float(n_k) * u_k)
-        total = sum(pid_scores)
-        return [s / total for s in pid_scores]
+        inv_total = 1.0 / sum(pid_scores)
+        return [s * inv_total for s in pid_scores]
+
 
 
 def main():
-    vlm_lambda = 0.1 if "--lambda_vlm=0.1" in sys.argv else 0.0
+    vlm_lambda = _parse_vlm_lambda(sys.argv[1:])    
     device = "cuda" if torch.cuda.is_available() else "cpu"
     use_amp = device == "cuda"
     set_all_seeds(SEED)
@@ -144,7 +159,8 @@ def main():
             adapter.load_state_dict(weighted_fedavg(local_adaps, pid_weights))
 
         val_sum = evaluate_global(global_model, env["val_fast_loader"], device, compute_hd95=False)
-        cur_md = float(np.mean([val_sum["whole"][0], val_sum["core"][0], val_sum["enh"][0]]))
+        cur_md = (val_sum["whole"][0] + val_sum["core"][0] + val_sum["enh"][0]) / 3.0
+
         new_global_sd = global_model.state_dict()
         torch.save(new_global_sd, out_dir / "models" / f"global_round_{rnd}.pth")
         if cur_md > best_mean_dice:
