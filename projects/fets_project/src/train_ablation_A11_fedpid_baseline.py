@@ -3,8 +3,6 @@ import random
 import sys
 import time
 from pathlib import Path
-
-import numpy as np
 import torch
 import torch.nn.functional as F
 import torch.optim as optim
