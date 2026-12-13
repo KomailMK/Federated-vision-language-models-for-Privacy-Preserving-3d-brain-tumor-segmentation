@@ -1,3 +1,14 @@
+# src/train_ablation_A11_fedpid_baseline.py
+"""
+Ablation A11: Like-for-Like FeTS 2024 FedPID Aggregator Baseline on 3D SegResNet
+Addresses Round-2 Reviewer Question 3, Weakness 4, & Detailed Comment 2d:
+- Implements the Proportional-Integral-Derivative (FedPID, Zenk et al., Nature Communications 2025)
+  stateful cost-based aggregation controller under the exact same 23-site 80/20 FeTS 2022 split
+  (N_train=1,005, N_val=246), MONAI preprocessing, m=6 subsampling, and 50-round budget!
+- By default runs Vision-Only FedPID (--lambda_vlm 0.0) for direct vision-aggregator comparison;
+  pass `--lambda_vlm 0.1` to run FedPID + Fed-VLM combined! Saves to experiments/A11/.
+"""
+
 import copy
 import json
 import random
@@ -40,7 +51,7 @@ class FedPIDController:
         self.prev_loss = {str(c): None for c in client_ids}
 
     def compute_weights(self, selected_cids, sample_counts, client_losses):
-        mean_l = (sum(client_losses) / len(client_losses)) + 1e-8
+        mean_l = float(np.mean(client_losses)) + 1e-8
         pid_scores = []
         for cid, n_k, l_k in zip(selected_cids, sample_counts, client_losses):
             c_str = str(cid)
@@ -68,15 +79,9 @@ def main():
 
     global_model = make_segresnet(device)
     adapter = VLMAdapter(in_channels=128, proj_dim=512).to(device) if vlm_lambda > 0 else None
-    m_loc = copy.deepcopy(global_model)
-    a_loc = copy.deepcopy(adapter) if adapter is not None else None
     crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
 
     client_ids = list(env["mapping"].keys())
-    client_datasets = {
-        cid: BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"])
-        for cid in client_ids
-    }
     pid = FedPIDController(client_ids)
     best_mean_dice = -1.0
     logs = []
@@ -84,49 +89,41 @@ def main():
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
         local_models, local_adaps, sample_counts, client_losses = [], [], [], []
-        global_sd = global_model.state_dict()
-        adapter_sd = adapter.state_dict() if adapter is not None else None
         t0 = time.time()
 
         for cid in selected:
-            m_loc.load_state_dict(global_sd)
-            m_loc.train()
-            if a_loc is not None:
-                a_loc.load_state_dict(adapter_sd)
-                a_loc.train()
-                params = list(m_loc.parameters()) + list(a_loc.parameters())
-            else:
-                params = m_loc.parameters()
+            m_loc = copy.deepcopy(global_model); m_loc.train()
+            a_loc = copy.deepcopy(adapter) if adapter is not None else None
+            params = list(m_loc.parameters()) + (list(a_loc.parameters()) if a_loc is not None else [])
             opt = optim.AdamW(params, lr=LR, weight_decay=1e-5)
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
-            loader = DataLoader(client_datasets[cid], batch_size=1, shuffle=True, pin_memory=use_amp)
+            loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
 
-            loss_sum = torch.zeros((), device=device, dtype=torch.float32)
-            n_steps = 0
+            ep_losses = []
             for _ in range(LOCAL_EPOCHS):
                 for batch in loader:
-                    x = batch["image"].to(device, dtype=torch.float32, non_blocking=use_amp)
-                    y = format_target_mask(batch["seg"].to(device, non_blocking=use_amp))
+                    x = batch["image"].to(device).float()
+                    y = format_target_mask(batch["seg"].to(device))
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", enabled=use_amp):
                         logits, bottleneck = forward_segresnet_with_bottleneck(m_loc, x)
                         loss = crit_seg(logits, y)
                         if a_loc is not None:
-                            v_img = a_loc(bottleneck).float()
-                            t_vec = batch["text_emb"].to(device, dtype=torch.float32, non_blocking=use_amp)
-                            loss = loss + vlm_lambda * (1.0 - F.cosine_similarity(v_img, t_vec, dim=1).mean())
+                            v_img = F.normalize(a_loc(bottleneck).float(), dim=1)
+                            t_vec = F.normalize(batch["text_emb"].to(device).float(), dim=1)
+                            loss = loss + vlm_lambda * (1.0 - (v_img * t_vec).sum(dim=1).mean())
                     scaler.scale(loss).backward()
                     scaler.step(opt)
                     scaler.update()
-                    loss_sum += loss.detach().float()
-                    n_steps += 1
+                    ep_losses.append(float(loss.detach().item()))
 
-            local_models.append({k: v.detach().to("cpu", copy=True) for k, v in m_loc.state_dict().items()})
+            local_models.append({k: v.detach().cpu().clone() for k, v in m_loc.state_dict().items()})
             if a_loc is not None:
-                local_adaps.append({k: v.detach().to("cpu", copy=True) for k, v in a_loc.state_dict().items()})
+                local_adaps.append({k: v.detach().cpu().clone() for k, v in a_loc.state_dict().items()})
             sample_counts.append(len(env["mapping"][cid]))
-            client_losses.append(float((loss_sum / max(n_steps, 1)).item()))
-            del opt
+            client_losses.append(float(np.mean(ep_losses)))
+            if use_amp:
+                torch.cuda.empty_cache()
 
         pid_weights = pid.compute_weights(selected, sample_counts, client_losses)
         global_model.load_state_dict(weighted_fedavg(local_models, pid_weights))
@@ -140,15 +137,7 @@ def main():
             best_mean_dice = cur_md
             torch.save(global_model.state_dict(), out_dir / "models" / "best_global_model.pth")
 
-        logs.append({
-            "round": rnd,
-            "selected": [str(c) for c in selected],
-            "pid_weights": [round(w, 4) for w in pid_weights],
-            "val": val_sum,
-            "mean_dice": round(cur_md, 4),
-            "best_mean_dice": round(best_mean_dice, 4),
-            "time_s": round(time.time() - t0, 2),
-        })
+        logs.append({"round": rnd, "selected": [str(c) for c in selected], "pid_weights": [round(w, 4) for w in pid_weights], "val": val_sum, "mean_dice": round(cur_md, 4), "best_mean_dice": round(best_mean_dice, 4), "time_s": round(time.time() - t0, 2)})
         with open(out_dir / "train_logs_fedpid.json", "w") as f:
             json.dump(logs, f, indent=2)
         print(f"[{sub_tag}] Round {rnd+1:02d}/{ROUNDS} | Fast38={cur_md:.4f} (Best={best_mean_dice:.4f})")
