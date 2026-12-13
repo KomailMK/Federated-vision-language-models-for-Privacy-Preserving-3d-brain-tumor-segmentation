@@ -35,28 +35,23 @@ def _parse_vlm_lambda(argv):
 
 class FedPIDController:
     """Computes PID-modulated aggregation weights from per-client training loss trajectories."""
-    def __init__(self, client_ids, kp=KP, ki=KI, kd=KD):
+    def __init__(self, client_ids=(), kp=KP, ki=KI, kd=KD):
         self.kp, self.ki, self.kd = kp, ki, kd
-        self.integral = {str(c): 0.0 for c in client_ids}
-        self.prev_loss = {str(c): None for c in client_ids}
+        self.integral, self.prev_loss = {}, {}
 
     def compute_weights(self, selected_cids, sample_counts, client_losses):
-        inv_mean_l = 1.0 / (sum(client_losses) / len(client_losses) + 1e-8)
-        kp, ki, kd = self.kp, self.ki, self.kd
-        integral, prev_loss = self.integral, self.prev_loss
-        pid_scores = []
+        inv_mean = 1.0 / (sum(client_losses) / len(client_losses) + 1e-8)
+        scores = []
         for cid, n_k, l_k in zip(selected_cids, sample_counts, client_losses):
-            c_str = str(cid)
-            err = l_k * inv_mean_l
-            integ = 0.8 * integral[c_str] + err
-            integral[c_str] = integ
-            prev = prev_loss[c_str]
-            deriv = 0.0 if prev is None or prev <= l_k else (prev - l_k) * inv_mean_l
-            prev_loss[c_str] = l_k
-            u_k = max(0.1, kp * err + ki * integ + kd * deriv)
-            pid_scores.append(float(n_k) * u_k)
-        inv_total = 1.0 / sum(pid_scores)
-        return [s * inv_total for s in pid_scores]
+            c = str(cid)
+            err = l_k * inv_mean
+            integ = self.integral[c] = 0.8 * self.integral.get(c, 0.0) + err
+            prev = self.prev_loss.get(c)
+            deriv = 0.0 if prev is None or prev <= l_k else (prev - l_k) * inv_mean
+            self.prev_loss[c] = l_k
+            scores.append(float(n_k) * max(0.1, self.kp * err + self.ki * integ + self.kd * deriv))
+        inv_total = 1.0 / sum(scores)
+        return [s * inv_total for s in scores]
 
 
 def main():
