@@ -105,7 +105,8 @@ def main():
 
             loader = client_loaders[cid]
 
-            ep_losses = []
+            ep_loss_sum = torch.zeros((), device=device, dtype=torch.float32)
+            n_steps = 0
             for _ in range(LOCAL_EPOCHS):
                 for batch in loader:
                     x = batch["image"].to(device, dtype=torch.float32, non_blocking=use_amp)
@@ -127,14 +128,15 @@ def main():
                     scaler.scale(loss).backward()
                     scaler.step(opt)
                     scaler.update()
-                    ep_losses.append(float(loss.detach().item()))
-
+                    ep_loss_sum += loss.detach()
+                    n_steps += 1
 
             local_models.append({k: v.detach().to("cpu", copy=True) for k, v in m_loc.state_dict().items()})
             if a_loc is not None:
                 local_adaps.append({k: v.detach().to("cpu", copy=True) for k, v in a_loc.state_dict().items()})
             sample_counts.append(len(env["mapping"][cid]))
-            client_losses.append(float(np.mean(ep_losses)))
+            client_losses.append(ep_loss_sum.item() / max(1, n_steps))
+
 
         pid_weights = pid.compute_weights(selected, sample_counts, client_losses)
         global_model.load_state_dict(weighted_fedavg(local_models, pid_weights))
