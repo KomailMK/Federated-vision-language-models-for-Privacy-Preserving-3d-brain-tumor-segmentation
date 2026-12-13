@@ -67,6 +67,9 @@ def main():
 
     global_model = make_segresnet(device)
     adapter = VLMAdapter(in_channels=128, proj_dim=512).to(device) if vlm_lambda > 0 else None
+    m_loc = make_segresnet(device)
+    a_loc = VLMAdapter(in_channels=128, proj_dim=512).to(device) if adapter is not None else None
+    loc_params = list(m_loc.parameters()) + (list(a_loc.parameters()) if a_loc is not None else [])
     crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
 
     client_ids = list(env["mapping"].keys())
@@ -77,13 +80,17 @@ def main():
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
         local_models, local_adaps, sample_counts, client_losses = [], [], [], []
+        global_sd = global_model.state_dict()
+        adap_sd = adapter.state_dict() if adapter is not None else None
         t0 = time.time()
 
         for cid in selected:
-            m_loc = copy.deepcopy(global_model); m_loc.train()
-            a_loc = copy.deepcopy(adapter) if adapter is not None else None
-            params = list(m_loc.parameters()) + (list(a_loc.parameters()) if a_loc is not None else [])
-            opt = optim.AdamW(params, lr=LR, weight_decay=1e-5)
+            m_loc.load_state_dict(global_sd)
+            m_loc.train()
+            if a_loc is not None:
+                a_loc.load_state_dict(adap_sd)
+                a_loc.train()
+            opt = optim.AdamW(loc_params, lr=LR, weight_decay=1e-5)
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
             loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
 
@@ -105,13 +112,11 @@ def main():
                     scaler.update()
                     ep_losses.append(float(loss.detach().item()))
 
-            local_models.append({k: v.detach().cpu().clone() for k, v in m_loc.state_dict().items()})
+            local_models.append({k: v.detach().to("cpu", copy=True) for k, v in m_loc.state_dict().items()})
             if a_loc is not None:
-                local_adaps.append({k: v.detach().cpu().clone() for k, v in a_loc.state_dict().items()})
+                local_adaps.append({k: v.detach().to("cpu", copy=True) for k, v in a_loc.state_dict().items()})
             sample_counts.append(len(env["mapping"][cid]))
             client_losses.append(float(np.mean(ep_losses)))
-            if use_amp:
-                torch.cuda.empty_cache()
 
         pid_weights = pid.compute_weights(selected, sample_counts, client_losses)
         global_model.load_state_dict(weighted_fedavg(local_models, pid_weights))
@@ -120,10 +125,12 @@ def main():
 
         val_sum = evaluate_global(global_model, env["val_fast_loader"], device, compute_hd95=False)
         cur_md = float(np.mean([val_sum["whole"][0], val_sum["core"][0], val_sum["enh"][0]]))
-        torch.save(global_model.state_dict(), out_dir / "models" / f"global_round_{rnd}.pth")
+        new_global_sd = global_model.state_dict()
+        torch.save(new_global_sd, out_dir / "models" / f"global_round_{rnd}.pth")
         if cur_md > best_mean_dice:
             best_mean_dice = cur_md
-            torch.save(global_model.state_dict(), out_dir / "models" / "best_global_model.pth")
+            torch.save(new_global_sd, out_dir / "models" / "best_global_model.pth")
+
 
         logs.append({"round": rnd, "selected": [str(c) for c in selected], "pid_weights": [round(w, 4) for w in pid_weights], "val": val_sum, "mean_dice": round(cur_md, 4), "best_mean_dice": round(best_mean_dice, 4), "time_s": round(time.time() - t0, 2)})
         with open(out_dir / "train_logs_fedpid.json", "w") as f:
