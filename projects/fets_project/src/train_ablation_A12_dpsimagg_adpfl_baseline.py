@@ -108,10 +108,13 @@ def main():
 
     global_model = make_segresnet(device)
     adapter = VLMAdapter(in_channels=128, proj_dim=512).to(device)
+    g_model_cpu = _cpu_snapshot(global_model)
+    g_adap_cpu = _cpu_snapshot(adapter)
     m_loc = make_segresnet(device)
     a_loc = VLMAdapter(in_channels=128, proj_dim=512).to(device)
     loc_params = list(m_loc.parameters()) + list(a_loc.parameters())
     crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
+
 
     client_ids = list(env["mapping"].keys())
     clip_c_backbone = INIT_CLIP_C
@@ -152,23 +155,24 @@ def main():
             local_adaps.append(_cpu_snapshot(a_loc))
             sample_counts.append(len(env["mapping"][cid]))
 
-        g_model_cpu = _cpu_snapshot(global_model)
-        g_adap_cpu = _cpu_snapshot(adapter)
+        g_model_cpu, clip_c_backbone, mean_bn_norm = dp_simagg_adaptive_aggregate(
+            g_model_cpu, local_models, sample_counts, clip_c_backbone, DP_SIGMA
+        )
+        g_adap_cpu, clip_c_adapter, _ = dp_simagg_adaptive_aggregate(
+            g_adap_cpu, local_adaps, sample_counts, clip_c_adapter, DP_SIGMA
+        )
 
-
-        new_m_sd, clip_c_backbone, mean_bn_norm = dp_simagg_adaptive_aggregate(g_model_cpu, local_models, sample_counts, clip_c_backbone, DP_SIGMA)
-        new_a_sd, clip_c_adapter, _ = dp_simagg_adaptive_aggregate(g_adap_cpu, local_adaps, sample_counts, clip_c_adapter, DP_SIGMA)
-
-        global_model.load_state_dict(new_m_sd)
-        adapter.load_state_dict(new_a_sd)
+        global_model.load_state_dict(g_model_cpu)
+        adapter.load_state_dict(g_adap_cpu)
 
         val_sum = evaluate_global(global_model, env["val_fast_loader"], device, compute_hd95=False)
         cur_md = float(np.mean([val_sum["whole"][0], val_sum["core"][0], val_sum["enh"][0]]))
-        torch.save(global_model.state_dict(), out_dir / "models" / f"global_round_{rnd}.pth")
+        torch.save(g_model_cpu, out_dir / "models" / f"global_round_{rnd}.pth")
         if cur_md > best_mean_dice:
             best_mean_dice = cur_md
-            torch.save(global_model.state_dict(), out_dir / "models" / "best_global_model.pth")
-            torch.save(adapter.state_dict(), out_dir / "models" / "best_adapter.pth")
+            torch.save(g_model_cpu, out_dir / "models" / "best_global_model.pth")
+            torch.save(g_adap_cpu, out_dir / "models" / "best_adapter.pth")
+
 
         logs.append({"round": rnd, "selected": [str(c) for c in selected], "clip_c_backbone": round(clip_c_backbone, 4), "mean_backbone_norm": round(mean_bn_norm, 4), "val": val_sum, "mean_dice": round(cur_md, 4), "best_mean_dice": round(best_mean_dice, 4), "time_s": round(time.time() - t0, 2)})
         with open(out_dir / "train_logs_dpsimagg.json", "w") as f:
