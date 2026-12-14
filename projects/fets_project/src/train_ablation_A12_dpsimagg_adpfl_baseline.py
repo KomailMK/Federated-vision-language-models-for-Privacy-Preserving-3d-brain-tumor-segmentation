@@ -115,8 +115,16 @@ def main():
     loc_params = list(m_loc.parameters()) + list(a_loc.parameters())
     crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
 
-
+    mapping = env["mapping"]
     client_ids = list(env["mapping"].keys())
+    preproc_str = str(env["preproc_dir"])
+    client_loaders = { 
+                      
+        cid: DataLoader(BraTSPreprocDataset(mapping[cid], preproc_str, env["emb_map"]), batch_size=1, shuffle=True, pin_memory=use_amp,
+                        )
+        
+        for cid in client_ids
+    }
     clip_c_backbone = INIT_CLIP_C
     clip_c_adapter = INIT_CLIP_C
     best_mean_dice = -1.0
@@ -137,23 +145,24 @@ def main():
             loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
 
             for _ in range(LOCAL_EPOCHS):
-                for batch in loader:
-                    x = batch["image"].to(device).float()
-                    y = format_target_mask(batch["seg"].to(device))
-                    t_vec = F.normalize(batch["text_emb"].to(device).float(), dim=1)
+                for batch in client_loaders[cid]:
+                    x = batch["image"].to(device, dtype=torch.float32, non_blocking=use_amp)
+                    y = format_target_mask(batch["seg"].to(device, non_blocking=use_amp))
+                    t_vec = batch["text_emb"].to(device, dtype=torch.float32, non_blocking=use_amp)
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", enabled=use_amp):
                         logits, bottleneck = forward_segresnet_with_bottleneck(m_loc, x)
                         seg_loss = crit_seg(logits, y)
-                        v_img = F.normalize(a_loc(bottleneck).float(), dim=1)
-                        loss = seg_loss + VLM_LAMBDA * (1.0 - (v_img * t_vec).sum(dim=1).mean())
+                        vlm_loss = 1.0 - F.cosine_similarity(a_loc(bottleneck).float(), t_vec, dim=1, eps=1e-12).mean()
+                        loss = seg_loss + VLM_LAMBDA * vlm_loss
                     scaler.scale(loss).backward()
                     scaler.step(opt)
                     scaler.update()
 
             local_models.append(_cpu_snapshot(m_loc))
             local_adaps.append(_cpu_snapshot(a_loc))
-            sample_counts.append(len(env["mapping"][cid]))
+            sample_counts.append(len(mapping[cid]))
+
 
         g_model_cpu, clip_c_backbone, mean_bn_norm = dp_simagg_adaptive_aggregate(
             g_model_cpu, local_models, sample_counts, clip_c_backbone, DP_SIGMA
