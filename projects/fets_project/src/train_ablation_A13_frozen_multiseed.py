@@ -4,7 +4,7 @@ import sys
 import time
 from pathlib import Path
 
-import numpy as np
+import math
 import pandas as pd
 import torch
 import torch.nn.functional as F
@@ -114,7 +114,8 @@ def main():
         agg_sd = weighted_fedavg(local_models, weights)
         global_model.load_state_dict(agg_sd)
         val_sum = evaluate_global(global_model, env["val_fast_loader"], device, compute_hd95=False)
-        cur_md = float(np.mean([val_sum["whole"][0], val_sum["core"][0], val_sum["enh"][0]]))
+        cur_md = (val_sum["whole"][0] + val_sum["core"][0] + val_sum["enh"][0]) / 3.0
+
         torch.save(agg_sd, models_dir / f"global_round_{rnd}.pth")
         if cur_md > best_mean_dice:
             best_mean_dice = cur_md
@@ -137,12 +138,24 @@ def main():
     df_s123, _ = save_final_evaluation_and_comparisons("A13_frozen_seed123", out_dir, global_model, env, device)
     a3_s42_csv = env["exp_dir"] / "A3" / "final_per_case_metrics_frozen.csv"
     if a3_s42_csv.exists():
-        df_s42 = pd.read_csv(a3_s42_csv).sort_values("Subject_ID").reset_index(drop=True)
+        subregions = [("WT", "Dice_Whole"), ("TC", "Dice_Core"), ("ET", "Dice_Enh"), ("Mean", "Dice_Mean")]
+        dice_cols = [col for _, col in subregions]
+        s42_means = pd.read_csv(a3_s42_csv, usecols=dice_cols).mean()
+        s123_means = df_s123[dice_cols].mean()
+        inv_sqrt2 = 1.0 / math.sqrt(2.0)
         ms_rows = []
-        for lbl, col in [("WT", "Dice_Whole"), ("TC", "Dice_Core"), ("ET", "Dice_Enh"), ("Mean", "Dice_Mean")]:
-            m42, m123 = df_s42[col].mean(), df_s123[col].mean()
-            ms_rows.append({"Subregion": lbl, "Seed42_Mean": round(m42, 4), "Seed123_Mean": round(m123, 4), "CrossSeed_Mean_SD": f"{np.mean([m42, m123]):.4f} ± {np.std([m42, m123], ddof=1):.4f}"})
+        for lbl, col in subregions:
+            m42, m123 = float(s42_means[col]), float(s123_means[col])
+            mean_2 = (m42 + m123) * 0.5
+            sd_2 = abs(m42 - m123) * inv_sqrt2
+            ms_rows.append({
+                "Subregion": lbl,
+                "Seed42_Mean": round(m42, 4),
+                "Seed123_Mean": round(m123, 4),
+                "CrossSeed_Mean_SD": f"{mean_2:.4f} ± {sd_2:.4f}",
+            })
         pd.DataFrame(ms_rows).to_csv(out_dir / "A13_frozen_multiseed_summary.csv", index=False)
+
 
 
 if __name__ == "__main__":
