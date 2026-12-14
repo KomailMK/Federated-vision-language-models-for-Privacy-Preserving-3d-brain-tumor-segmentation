@@ -92,6 +92,9 @@ def dp_simagg_adaptive_aggregate(global_sd, local_sds, sample_counts, clip_c, si
     next_clip_c = float(0.8 * clip_c + 0.2 * max(0.05, float(np.median(unclipped_norms))))
     return new_sd, next_clip_c, float(np.mean(unclipped_norms))
 
+def _cpu_snapshot(module):
+    return {k: v.detach().to("cpu", copy=True) for k, v in module.state_dict().items()}
+
 
 
 def main():
@@ -105,6 +108,9 @@ def main():
 
     global_model = make_segresnet(device)
     adapter = VLMAdapter(in_channels=128, proj_dim=512).to(device)
+    m_loc = make_segresnet(device)
+    a_loc = VLMAdapter(in_channels=128, proj_dim=512).to(device)
+    loc_params = list(m_loc.parameters()) + list(a_loc.parameters())
     crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
 
     client_ids = list(env["mapping"].keys())
@@ -116,12 +122,14 @@ def main():
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
         local_models, local_adaps, sample_counts = [], [], []
+        global_sd = global_model.state_dict()
+        adap_sd = adapter.state_dict()
         t0 = time.time()
 
         for cid in selected:
-            m_loc = copy.deepcopy(global_model); m_loc.train()
-            a_loc = copy.deepcopy(adapter); a_loc.train()
-            opt = optim.AdamW(list(m_loc.parameters()) + list(a_loc.parameters()), lr=LR, weight_decay=1e-5)
+            m_loc.load_state_dict(global_sd); m_loc.train()
+            a_loc.load_state_dict(adap_sd); a_loc.train()
+            opt = optim.AdamW(loc_params, lr=LR, weight_decay=1e-5)
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
             loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
 
@@ -140,14 +148,13 @@ def main():
                     scaler.step(opt)
                     scaler.update()
 
-            local_models.append({k: v.detach().cpu().clone() for k, v in m_loc.state_dict().items()})
-            local_adaps.append({k: v.detach().cpu().clone() for k, v in a_loc.state_dict().items()})
+            local_models.append(_cpu_snapshot(m_loc))
+            local_adaps.append(_cpu_snapshot(a_loc))
             sample_counts.append(len(env["mapping"][cid]))
-            if use_amp:
-                torch.cuda.empty_cache()
 
-        g_model_cpu = {k: v.detach().cpu().clone() for k, v in global_model.state_dict().items()}
-        g_adap_cpu = {k: v.detach().cpu().clone() for k, v in adapter.state_dict().items()}
+        g_model_cpu = _cpu_snapshot(global_model)
+        g_adap_cpu = _cpu_snapshot(adapter)
+
 
         new_m_sd, clip_c_backbone, mean_bn_norm = dp_simagg_adaptive_aggregate(g_model_cpu, local_models, sample_counts, clip_c_backbone, DP_SIGMA)
         new_a_sd, clip_c_adapter, _ = dp_simagg_adaptive_aggregate(g_adap_cpu, local_adaps, sample_counts, clip_c_adapter, DP_SIGMA)
