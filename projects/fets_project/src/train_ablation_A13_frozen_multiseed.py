@@ -66,13 +66,11 @@ def main():
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
         local_models, weights = [], []
-        global_sd = global_model.state_dict()
         t0 = time.time()
 
         for cid in selected:
-            m_loc.load_state_dict(global_sd)
-            m_loc.train()
-            opt = optim.AdamW(loc_params, lr=LR, weight_decay=1e-5)
+            m_loc = copy.deepcopy(global_model); m_loc.train()
+            opt = optim.AdamW(m_loc.parameters(), lr=LR, weight_decay=1e-5)
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
             loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
 
@@ -91,7 +89,7 @@ def main():
                     scaler.step(opt)
                     scaler.update()
 
-            local_models.append({k: v.detach().to("cpu", copy=True) for k, v in m_loc.state_dict().items()})
+            local_models.append({k: v.detach().cpu().clone() for k, v in m_loc.state_dict().items()})
             weights.append(len(env["mapping"][cid]))
             if use_amp:
                 torch.cuda.empty_cache()
