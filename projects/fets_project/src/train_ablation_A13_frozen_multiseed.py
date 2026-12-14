@@ -1,15 +1,3 @@
-# src/train_ablation_A13_frozen_multiseed.py
-"""
-Ablation A13: Multi-Seed Frozen Adapter Initialization Replication (Seed = 123)
-Addresses Round-2 Reviewer Question 5 & Detailed Comment 2c:
-- Quantifies variance across random initializations of the frozen Kaiming projection
-  (0.0 MB adapter payload) by replicating Ablation A3 under an independent pseudo-random
-  seed (Seed = 123 -> independent frozen random matrix base W_1^(123), W_2^(123), independent
-  SegResNet initialization, and independent 50-round client sampling trajectory).
-- Saves checkpoints, SVD spectrum of the new frozen base, and paired N=246 comparisons
-  against both Frozen A3 (Seed=42) and Vision Baseline to experiments/A13/.
-"""
-
 import copy
 import json
 import random
