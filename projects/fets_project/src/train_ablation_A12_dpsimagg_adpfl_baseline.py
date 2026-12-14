@@ -47,6 +47,7 @@ INIT_CLIP_C = 1.0
 SEED = 42
 
 
+@torch.no_grad()
 def dp_simagg_adaptive_aggregate(global_sd, local_sds, sample_counts, clip_c, sigma_dp):
     """
     Central DP-SimAgg + ADP-FL adaptive clipping:
@@ -64,25 +65,33 @@ def dp_simagg_adaptive_aggregate(global_sd, local_sds, sample_counts, clip_c, si
     unclipped_norms = []
 
     for sd_loc, w_k in zip(local_sds, weights):
-        delta = {k: (sd_loc[k] - global_sd[k]) for k in float_keys}
-        l2 = math.sqrt(sum((d.float() ** 2).sum().item() for d in delta.values()))
+        delta = {k: sd_loc[k] - global_sd[k] for k in float_keys}
+        sq_norm = 0.0
+        for d in delta.values():
+            n_val = torch.linalg.vector_norm(d, dtype=torch.float32).item()
+            sq_norm += n_val * n_val
+        l2 = math.sqrt(sq_norm)
         unclipped_norms.append(l2)
-        c_fac = max(1.0, l2 / clip_c)
+        scale = w_k / max(1.0, l2 / clip_c)
         for k in float_keys:
-            agg_delta[k] += (delta[k] / c_fac) * w_k
+            agg_delta[k].add_(delta[k], alpha=scale)
 
     # Central DP-SimAgg server noise calibrated to worst-case client sensitivity (max_w * clip_c)
     noise_std = sigma_dp * clip_c * max_w
-    new_sd = copy.deepcopy(global_sd)
+    new_sd = {}
     for k in float_keys:
-        noise = torch.normal(0.0, noise_std, size=agg_delta[k].size(), dtype=agg_delta[k].dtype)
-        new_sd[k] = global_sd[k] + agg_delta[k] + noise
-    for k in new_sd.keys():
-        if not new_sd[k].is_floating_point():
-            new_sd[k] = local_sds[0][k]
+        acc = agg_delta[k]
+        acc.add_(global_sd[k])
+        if noise_std > 0.0:
+            acc.add_(torch.normal(0.0, noise_std, size=acc.shape, dtype=acc.dtype, device=acc.device))
+        new_sd[k] = acc
+    for k in global_sd:
+        if k not in new_sd:
+            new_sd[k] = local_sds[0][k].clone()
 
     next_clip_c = float(0.8 * clip_c + 0.2 * max(0.05, float(np.median(unclipped_norms))))
     return new_sd, next_clip_c, float(np.mean(unclipped_norms))
+
 
 
 def main():
