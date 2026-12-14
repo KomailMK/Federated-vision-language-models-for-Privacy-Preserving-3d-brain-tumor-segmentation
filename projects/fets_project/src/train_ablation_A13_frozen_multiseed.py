@@ -123,8 +123,8 @@ def main():
         logs.append({
             "round": rnd,
             "selected": [str(c) for c in selected],
-            "stable_rank": round(sr_123, 2),
-            "cond_num": round(cond_123, 2),
+            "stable_rank": sr_123_r,
+            "cond_num": cond_123_r,
             "val": val_sum,
             "mean_dice": round(cur_md, 4),
             "best_mean_dice": round(best_mean_dice, 4),
@@ -148,10 +148,9 @@ def main():
 if __name__ == "__main__":
     if "--self-check" in sys.argv:
         set_all_seeds(SEED)
-        ad = VLMAdapter(128, 512)
-        for p in ad.parameters():
-            p.requires_grad = False
+        ad = VLMAdapter(128, 512).requires_grad_(False)
         assert sum(p.numel() for p in ad.parameters() if p.requires_grad) == 0
         print("[Self-Check OK] A13 Frozen Seed=123 trainable adapter params = 0")
     else:
         main()
+
