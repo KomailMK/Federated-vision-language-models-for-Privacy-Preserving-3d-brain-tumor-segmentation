@@ -58,10 +58,19 @@ def main():
     cond_123 = float(sv[0] / sv[-1])
     print(f"[A13 Frozen Seed={SEED}] Frozen Projection Stable Rank={sr_123:.2f}/128, Cond κ={cond_123:.2f}, Payload=0.0 MB")
 
-    crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
-    client_ids = list(env["mapping"].keys())
+    mapping = env["mapping"]
+    client_ids = list(mapping.keys())
+    preproc_str = str(env["preproc_dir"])
+    client_loaders = {
+        cid: DataLoader(
+            BraTSPreprocDataset(mapping[cid], preproc_str, env["emb_map"]),
+            batch_size=1, shuffle=True, pin_memory=use_amp,
+        )
+        for cid in client_ids
+    }
     best_mean_dice = -1.0
     logs = []
+
 
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
@@ -77,22 +86,23 @@ def main():
             loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
 
             for _ in range(LOCAL_EPOCHS):
-                for batch in loader:
-                    x = batch["image"].to(device).float()
-                    y = format_target_mask(batch["seg"].to(device))
-                    t_vec = F.normalize(batch["text_emb"].to(device).float(), dim=1)
+                for batch in client_loaders[cid]:
+                    x = batch["image"].to(device, dtype=torch.float32, non_blocking=use_amp)
+                    y = format_target_mask(batch["seg"].to(device, non_blocking=use_amp))
+                    t_vec = batch["text_emb"].to(device, dtype=torch.float32, non_blocking=use_amp)
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", enabled=use_amp):
                         logits, bottleneck = forward_segresnet_with_bottleneck(m_loc, x)
                         seg_loss = crit_seg(logits, y)
-                        v_img = F.normalize(adapter(bottleneck).float(), dim=1)
-                        loss = seg_loss + VLM_LAMBDA * (1.0 - (v_img * t_vec).sum(dim=1).mean())
+                        vlm_loss = 1.0 - F.cosine_similarity(adapter(bottleneck).float(), t_vec, dim=1, eps=1e-12).mean()
+                        loss = seg_loss + VLM_LAMBDA * vlm_loss
                     scaler.scale(loss).backward()
                     scaler.step(opt)
                     scaler.update()
 
             local_models.append({k: v.detach().to("cpu", copy=True) for k, v in m_loc.state_dict().items()})
-            weights.append(len(env["mapping"][cid]))
+            weights.append(len(mapping[cid]))
+
 
             if use_amp:
                 torch.cuda.empty_cache()
