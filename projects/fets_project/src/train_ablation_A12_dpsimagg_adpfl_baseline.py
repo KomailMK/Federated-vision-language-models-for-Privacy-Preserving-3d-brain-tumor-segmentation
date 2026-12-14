@@ -18,7 +18,7 @@ import sys
 import time
 from pathlib import Path
 
-import numpy as np
+from statistics import median 
 import torch
 import torch.nn.functional as F
 import torch.optim as optim
@@ -89,8 +89,8 @@ def dp_simagg_adaptive_aggregate(global_sd, local_sds, sample_counts, clip_c, si
         if k not in new_sd:
             new_sd[k] = local_sds[0][k].clone()
 
-    next_clip_c = float(0.8 * clip_c + 0.2 * max(0.05, float(np.median(unclipped_norms))))
-    return new_sd, next_clip_c, float(np.mean(unclipped_norms))
+    next_clip_c = 0.8 * clip_c + 0.2 * max(0.05, float(median(unclipped_norms)))
+    return new_sd, next_clip_c, sum(unclipped_norms) / len(unclipped_norms)
 
 def _cpu_snapshot(module):
     return {k: v.detach().to("cpu", copy=True) for k, v in module.state_dict().items()}
@@ -103,8 +103,10 @@ def main():
     set_all_seeds(SEED)
 
     out_dir = PROJECT_ROOT / "experiments" / "A12"
-    (out_dir / "models").mkdir(parents=True, exist_ok=True)
-    env = load_fets_env(proj_dim=512)
+    models_dir = out_dir / "models"
+    log_path = out_dir / "train_logs_dpsimagg.json"
+    models_dir.mkdir(parents=True, exist_ok=True)
+
 
     global_model = make_segresnet(device)
     adapter = VLMAdapter(in_channels=128, proj_dim=512).to(device)
@@ -175,18 +177,26 @@ def main():
         adapter.load_state_dict(g_adap_cpu)
 
         val_sum = evaluate_global(global_model, env["val_fast_loader"], device, compute_hd95=False)
-        cur_md = float(np.mean([val_sum["whole"][0], val_sum["core"][0], val_sum["enh"][0]]))
-        torch.save(g_model_cpu, out_dir / "models" / f"global_round_{rnd}.pth")
+        cur_md = (val_sum["whole"][0] + val_sum["core"][0] + val_sum["enh"][0]) / 3.0
+        torch.save(g_model_cpu, models_dir / f"global_round_{rnd}.pth")
         if cur_md > best_mean_dice:
             best_mean_dice = cur_md
-            torch.save(g_model_cpu, out_dir / "models" / "best_global_model.pth")
-            torch.save(g_adap_cpu, out_dir / "models" / "best_adapter.pth")
+            torch.save(g_model_cpu, models_dir / "best_global_model.pth")
+            torch.save(g_adap_cpu, models_dir / "best_adapter.pth")
 
-
-        logs.append({"round": rnd, "selected": [str(c) for c in selected], "clip_c_backbone": round(clip_c_backbone, 4), "mean_backbone_norm": round(mean_bn_norm, 4), "val": val_sum, "mean_dice": round(cur_md, 4), "best_mean_dice": round(best_mean_dice, 4), "time_s": round(time.time() - t0, 2)})
-        with open(out_dir / "train_logs_dpsimagg.json", "w") as f:
-            json.dump(logs, f, indent=2)
+        logs.append({
+            "round": rnd,
+            "selected": [str(c) for c in selected],
+            "clip_c_backbone": round(clip_c_backbone, 4),
+            "mean_backbone_norm": round(mean_bn_norm, 4),
+            "val": val_sum,
+            "mean_dice": round(cur_md, 4),
+            "best_mean_dice": round(best_mean_dice, 4),
+            "time_s": round(time.time() - t0, 2),
+        })
+        log_path.write_text(json.dumps(logs, indent=2))
         print(f"[A12 WholeModel-DPSimAgg/ADPFL] Round {rnd+1:02d}/{ROUNDS} | Fast38={cur_md:.4f} | C_bn={clip_c_backbone:.3f}")
+
 
     save_final_evaluation_and_comparisons("A12_dpsimagg", out_dir, global_model, env, device)
 
