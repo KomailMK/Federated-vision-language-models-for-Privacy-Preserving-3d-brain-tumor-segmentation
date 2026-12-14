@@ -3,18 +3,15 @@ import random
 import sys
 import time
 from pathlib import Path
-
 import math
 import pandas as pd
 import torch
 import torch.nn.functional as F
 import torch.optim as optim
 from torch.utils.data import DataLoader
-
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
-
 from monai.losses import DiceCELoss
 from src.dataset import BraTSPreprocDataset
 from src.vlm_adapter import VLMAdapter
@@ -23,15 +20,12 @@ from src.round2_fl_common import (
     load_fets_env, make_segresnet, save_final_evaluation_and_comparisons,
     set_all_seeds, weighted_fedavg,
 )
-
 ROUNDS = 50
 CLIENTS_PER_ROUND = 6
 LOCAL_EPOCHS = 2
 LR = 1e-4
 VLM_LAMBDA = 0.1
 SEED = 123  # Independent seed vs. Seed = 42 in Ablation A3
-
-
 def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     use_amp = device == "cuda"
@@ -42,7 +36,6 @@ def main():
     log_path = out_dir / "train_logs_frozen_seed123.json"
     models_dir.mkdir(parents=True, exist_ok=True)
     env = load_fets_env(proj_dim=512)
-
 
     global_model = make_segresnet(device)
     adapter = VLMAdapter(in_channels=128, proj_dim=512).to(device)
