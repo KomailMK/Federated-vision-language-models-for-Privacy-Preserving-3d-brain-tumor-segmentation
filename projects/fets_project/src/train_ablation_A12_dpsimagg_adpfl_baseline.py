@@ -10,7 +10,7 @@ Addresses Round-2 Reviewer Question 3, Weakness 1/4, & Related Work (DP-SimAgg /
 - Saves checkpoints, logs, and paired N=246 Wilcoxon comparisons to experiments/A12/.
 """
 
-import copy
+
 import json
 import math
 import random
