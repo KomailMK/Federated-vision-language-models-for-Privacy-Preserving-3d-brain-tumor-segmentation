@@ -46,20 +46,20 @@ def main():
 
     global_model = make_segresnet(device)
     adapter = VLMAdapter(in_channels=128, proj_dim=512).to(device)
-    for p in adapter.parameters():
-        p.requires_grad = False
+    adapter.requires_grad_(False)
     adapter.eval()
-    torch.save(adapter.state_dict(), out_dir / "models" / "frozen_initial_adapter_seed123.pth")
+    torch.save(adapter.state_dict(), models_dir / "frozen_initial_adapter_seed123.pth")
 
     m_loc = copy.deepcopy(global_model)
     loc_params = list(m_loc.parameters())
 
-
-    w_eff = (adapter.fc[3].weight.detach().cpu() @ adapter.fc[1].weight.detach().cpu()).numpy()
-    sv = np.linalg.svd(w_eff, compute_uv=False)
-    sr_123 = float(np.sum(sv ** 2) / (sv[0] ** 2))
-    cond_123 = float(sv[0] / sv[-1])
+    with torch.inference_mode():
+        sv = torch.linalg.svdvals((adapter.fc[3].weight @ adapter.fc[1].weight).float())
+        sr_123 = (sv.square().sum() / sv[0].square()).item()
+        cond_123 = (sv[0] / sv[-1]).item()
+    sr_123_r, cond_123_r = round(sr_123, 2), round(cond_123, 2)
     print(f"[A13 Frozen Seed={SEED}] Frozen Projection Stable Rank={sr_123:.2f}/128, Cond κ={cond_123:.2f}, Payload=0.0 MB")
+
 
     mapping = env["mapping"]
     client_ids = list(mapping.keys())
