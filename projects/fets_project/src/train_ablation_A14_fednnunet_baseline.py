@@ -102,9 +102,9 @@ def main():
             loader = DataLoader(BraTSPreprocDataset(mapping[cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
 
             for _ in range(LOCAL_EPOCHS):
-                for batch in loader:
-                    x = batch["image"].to(device).float()
-                    y = format_target_mask(batch["seg"].to(device))
+                for batch in client_loaders[cid]:
+                    x = batch["image"].to(device, dtype=torch.float32, non_blocking=use_amp)
+                    y = format_target_mask(batch["seg"].to(device, non_blocking=use_amp))
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", enabled=use_amp):
                         logits = m_loc(x)
@@ -112,6 +112,7 @@ def main():
                     scaler.scale(loss).backward()
                     scaler.step(opt)
                     scaler.update()
+
 
             w_k = len(mapping[cid]) / total_samples
             with torch.no_grad():
