@@ -120,18 +120,27 @@ def main():
 
         global_model.load_state_dict(agg_sd)
 
-        global_model.load_state_dict(weighted_fedavg(local_models, weights))
+        global_model.load_state_dict(agg_sd)
         val_sum = evaluate_global(global_model, env["val_fast_loader"], device, compute_hd95=False)
         cur_md = float(np.mean([val_sum["whole"][0], val_sum["core"][0], val_sum["enh"][0]]))
-        torch.save(global_model.state_dict(), out_dir / "models" / f"global_round_{rnd}.pth")
+        torch.save(agg_sd, models_dir / f"global_round_{rnd}.pth")
         if cur_md > best_mean_dice:
             best_mean_dice = cur_md
-            torch.save(global_model.state_dict(), out_dir / "models" / "best_global_model.pth")
+            torch.save(agg_sd, models_dir / "best_global_model.pth")
 
-        logs.append({"round": rnd, "selected": [str(c) for c in selected], "params": n_params, "mb_fp32": round(mb_fp32, 2), "val": val_sum, "mean_dice": round(cur_md, 4), "best_mean_dice": round(best_mean_dice, 4), "time_s": round(time.time() - t0, 2)})
-        with open(out_dir / "train_logs_fednnunet.json", "w") as f:
-            json.dump(logs, f, indent=2)
+        logs.append({
+            "round": rnd,
+            "selected": [str(c) for c in selected],
+            "params": n_params,
+            "mb_fp32": mb_fp32_r,
+            "val": val_sum,
+            "mean_dice": round(cur_md, 4),
+            "best_mean_dice": round(best_mean_dice, 4),
+            "time_s": round(time.time() - t0, 2),
+        })
+        log_path.write_text(json.dumps(logs, indent=2))
         print(f"[A14 FednnU-Net] Round {rnd+1:02d}/{ROUNDS} | Fast38={cur_md:.4f} (Best={best_mean_dice:.4f})")
+
 
     save_final_evaluation_and_comparisons("A14_fednnunet", out_dir, global_model, env, device)
 
