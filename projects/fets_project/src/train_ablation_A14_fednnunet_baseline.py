@@ -5,7 +5,6 @@ import sys
 import time
 from pathlib import Path
 
-import numpy as np
 import torch
 import torch.optim as optim
 from torch.utils.data import DataLoader
