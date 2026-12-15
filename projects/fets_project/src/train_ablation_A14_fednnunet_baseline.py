@@ -28,20 +28,24 @@ LR = 1e-4
 SEED = 42
 
 
+NNUNET_KERNELS = ((3, 3, 3),) * 5
+NNUNET_STRIDES = ((1, 1, 1), (2, 2, 2), (2, 2, 2), (2, 2, 2), (2, 2, 2))
+NNUNET_UPSAMPLE_KERNELS = NNUNET_STRIDES[1:]
+
+
 def make_3d_nnunet(device):
-    kernels = [[3, 3, 3]] * 5
-    strides = [[1, 1, 1], [2, 2, 2], [2, 2, 2], [2, 2, 2], [2, 2, 2]]
     return DynUNet(
         spatial_dims=3,
         in_channels=4,
         out_channels=4,
-        kernel_size=kernels,
-        strides=strides,
-        upsample_kernel_size=strides[1:],
+        kernel_size=NNUNET_KERNELS,
+        strides=NNUNET_STRIDES,
+        upsample_kernel_size=NNUNET_UPSAMPLE_KERNELS,
         norm_name="INSTANCE",
         deep_supervision=False,
         res_block=True,
     ).to(device)
+
 
 
 def main():
