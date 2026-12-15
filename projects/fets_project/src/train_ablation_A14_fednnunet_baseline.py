@@ -50,17 +50,20 @@ def main():
     use_amp = device == "cuda"
     set_all_seeds(SEED)
 
-    out_dir = PROJECT_ROOT / "experiments" / "A14"
-    (out_dir / "models").mkdir(parents=True, exist_ok=True)
+        out_dir = PROJECT_ROOT / "experiments" / "A14"
+    models_dir = out_dir / "models"
+    log_path = out_dir / "train_logs_fednnunet.json"
+    models_dir.mkdir(parents=True, exist_ok=True)
     env = load_fets_env(proj_dim=512, custom_emb_dict={})
-
 
     global_model = make_3d_nnunet(device)
     m_loc = copy.deepcopy(global_model)
     loc_params = list(m_loc.parameters())
     n_params = sum(p.numel() for p in global_model.parameters())
     mb_fp32 = n_params * 4 / 1e6
+    mb_fp32_r = round(mb_fp32, 2)
     print(f"[A14 FednnU-Net (DynUNet)] Params: {n_params:,} ({mb_fp32:.2f} MB/direction, {mb_fp32*2:.2f} MB bidirectional/client)")
+
 
     mapping = env["mapping"]
     client_ids = list(mapping.keys())
