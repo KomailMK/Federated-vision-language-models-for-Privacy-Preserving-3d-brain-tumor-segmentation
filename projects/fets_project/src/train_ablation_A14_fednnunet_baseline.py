@@ -50,7 +50,7 @@ def main():
     use_amp = device == "cuda"
     set_all_seeds(SEED)
 
-        out_dir = PROJECT_ROOT / "experiments" / "A14"
+    out_dir = PROJECT_ROOT / "experiments" / "A14"
     models_dir = out_dir / "models"
     log_path = out_dir / "train_logs_fednnunet.json"
     models_dir.mkdir(parents=True, exist_ok=True)
