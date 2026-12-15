@@ -77,8 +77,6 @@ def main():
     }
     best_mean_dice = -1.0
     logs = []
-
-
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
         total_samples = float(sum(len(mapping[cid]) for cid in selected))
@@ -104,8 +102,6 @@ def main():
                     scaler.scale(loss).backward()
                     scaler.step(opt)
                     scaler.update()
-
-
             w_k = len(mapping[cid]) / total_samples
             with torch.no_grad():
                 if agg_sd is None:
@@ -127,7 +123,6 @@ def main():
         if cur_md > best_mean_dice:
             best_mean_dice = cur_md
             torch.save(agg_sd, models_dir / "best_global_model.pth")
-
         logs.append({
             "round": rnd,
             "selected": [str(c) for c in selected],
@@ -140,11 +135,7 @@ def main():
         })
         log_path.write_text(json.dumps(logs, indent=2))
         print(f"[A14 FednnU-Net] Round {rnd+1:02d}/{ROUNDS} | Fast38={cur_md:.4f} (Best={best_mean_dice:.4f})")
-
-
     save_final_evaluation_and_comparisons("A14_fednnunet", out_dir, global_model, env, device)
-
-
 if __name__ == "__main__":
     if "--self-check" in sys.argv:
         net = make_3d_nnunet("cpu")
