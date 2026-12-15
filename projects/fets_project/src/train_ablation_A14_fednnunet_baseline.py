@@ -75,8 +75,17 @@ def main():
 
     mapping = env["mapping"]
     client_ids = list(mapping.keys())
+    preproc_str = str(env["preproc_dir"])
+    client_loaders = {
+        cid: DataLoader(
+            BraTSPreprocDataset(mapping[cid], preproc_str, env["emb_map"]),
+            batch_size=1, shuffle=True, pin_memory=use_amp,
+        )
+        for cid in client_ids
+    }
     best_mean_dice = -1.0
     logs = []
+
 
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
