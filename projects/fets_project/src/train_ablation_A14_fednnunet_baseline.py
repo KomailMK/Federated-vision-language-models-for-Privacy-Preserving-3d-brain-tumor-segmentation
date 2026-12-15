@@ -73,14 +73,15 @@ def main():
     mb_fp32 = n_params * 4 / 1e6
     print(f"[A14 FednnU-Net (DynUNet)] Params: {n_params:,} ({mb_fp32:.2f} MB/direction, {mb_fp32*2:.2f} MB bidirectional/client)")
 
-    crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
-    client_ids = list(env["mapping"].keys())
+    mapping = env["mapping"]
+    client_ids = list(mapping.keys())
     best_mean_dice = -1.0
     logs = []
 
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
-        local_models, weights = [], []
+        total_samples = float(sum(len(mapping[cid]) for cid in selected))
+        agg_sd = None
         global_sd = global_model.state_dict()
         t0 = time.time()
 
@@ -89,7 +90,7 @@ def main():
             m_loc.train()
             opt = optim.AdamW(loc_params, lr=LR, weight_decay=1e-5)
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
-            loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
+            loader = DataLoader(BraTSPreprocDataset(mapping[cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
 
             for _ in range(LOCAL_EPOCHS):
                 for batch in loader:
@@ -103,10 +104,19 @@ def main():
                     scaler.step(opt)
                     scaler.update()
 
-            local_models.append({k: v.detach().to("cpu", copy=True) for k, v in m_loc.state_dict().items()})
-            weights.append(len(env["mapping"][cid]))
-            if use_amp:
-                torch.cuda.empty_cache()
+            w_k = len(mapping[cid]) / total_samples
+            with torch.no_grad():
+                if agg_sd is None:
+                    agg_sd = {
+                        k: (v.detach().to("cpu", copy=True).mul_(w_k) if v.is_floating_point() else v.detach().to("cpu", copy=True))
+                        for k, v in m_loc.state_dict().items()
+                    }
+                else:
+                    for k, v in m_loc.state_dict().items():
+                        if v.is_floating_point():
+                            agg_sd[k].add_(v.detach().to("cpu"), alpha=w_k)
+
+        global_model.load_state_dict(agg_sd)
 
         global_model.load_state_dict(weighted_fedavg(local_models, weights))
         val_sum = evaluate_global(global_model, env["val_fast_loader"], device, compute_hd95=False)
