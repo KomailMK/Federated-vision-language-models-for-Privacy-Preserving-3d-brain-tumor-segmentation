@@ -52,7 +52,8 @@ def main():
 
     out_dir = PROJECT_ROOT / "experiments" / "A14"
     (out_dir / "models").mkdir(parents=True, exist_ok=True)
-    env = load_fets_env(proj_dim=512)
+    env = load_fets_env(proj_dim=512, custom_emb_dict={})
+
 
     global_model = make_3d_nnunet(device)
     m_loc = copy.deepcopy(global_model)
