@@ -1,3 +1,15 @@
+# src/train_ablation_A14_fednnunet_baseline.py
+"""
+Ablation A14: Like-for-Like Federated 3D nnU-Net (MONAI DynUNet / FednnU-Net) Baseline
+Addresses Round-2 Reviewer Weakness 5 & Related Work (nnU-Net / FednnU-Net):
+- Trains MONAI's official 3D nnU-Net architecture (DynUNet with 5 resolution stages
+  128^3 -> 64^3 -> 32^3 -> 16^3 -> 8^3, instance normalization, and LeakyReLU) under the
+  exact same 23-institution 80/20 FeTS 2022 split (N_train=1,005, N_val=246), m=6 client
+  subsampling, AdamW/DiceCELoss, and 50-round federated protocol!
+- Logs parameter footprint, per-round MB bandwidth, and paired N=246 Wilcoxon comparisons
+  against both Vision SegResNet Baseline and Flagship DP-Fed-VLM to experiments/A14/.
+"""
+
 import copy
 import json
 import random
@@ -5,6 +17,7 @@ import sys
 import time
 from pathlib import Path
 
+import numpy as np
 import torch
 import torch.optim as optim
 from torch.utils.data import DataLoader
@@ -50,43 +63,34 @@ def main():
     set_all_seeds(SEED)
 
     out_dir = PROJECT_ROOT / "experiments" / "A14"
-    models_dir = out_dir / "models"
-    models_dir.mkdir(parents=True, exist_ok=True)
-    log_path = out_dir / "train_logs_fednnunet.json"
+    (out_dir / "models").mkdir(parents=True, exist_ok=True)
     env = load_fets_env(proj_dim=512)
 
     global_model = make_3d_nnunet(device)
-    m_loc = copy.deepcopy(global_model)
     n_params = sum(p.numel() for p in global_model.parameters())
     mb_fp32 = n_params * 4 / 1e6
     print(f"[A14 FednnU-Net (DynUNet)] Params: {n_params:,} ({mb_fp32:.2f} MB/direction, {mb_fp32*2:.2f} MB bidirectional/client)")
 
     crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
     client_ids = list(env["mapping"].keys())
-    client_datasets = {
-        cid: BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"])
-        for cid in client_ids
-    }
     best_mean_dice = -1.0
     logs = []
 
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
         local_models, weights = [], []
-        global_sd = global_model.state_dict()
         t0 = time.time()
 
         for cid in selected:
-            m_loc.load_state_dict(global_sd)
-            m_loc.train()
+            m_loc = copy.deepcopy(global_model); m_loc.train()
             opt = optim.AdamW(m_loc.parameters(), lr=LR, weight_decay=1e-5)
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
-            loader = DataLoader(client_datasets[cid], batch_size=1, shuffle=True, pin_memory=use_amp)
+            loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
 
             for _ in range(LOCAL_EPOCHS):
                 for batch in loader:
-                    x = batch["image"].to(device, dtype=torch.float32, non_blocking=use_amp)
-                    y = format_target_mask(batch["seg"].to(device, non_blocking=use_amp))
+                    x = batch["image"].to(device).float()
+                    y = format_target_mask(batch["seg"].to(device))
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", enabled=use_amp):
                         logits = m_loc(x)
@@ -95,30 +99,21 @@ def main():
                     scaler.step(opt)
                     scaler.update()
 
-            local_models.append({k: v.detach().to("cpu", copy=True) for k, v in m_loc.state_dict().items()})
+            local_models.append({k: v.detach().cpu().clone() for k, v in m_loc.state_dict().items()})
             weights.append(len(env["mapping"][cid]))
-            del opt
+            if use_amp:
+                torch.cuda.empty_cache()
 
-        agg_sd = weighted_fedavg(local_models, weights)
-        global_model.load_state_dict(agg_sd)
+        global_model.load_state_dict(weighted_fedavg(local_models, weights))
         val_sum = evaluate_global(global_model, env["val_fast_loader"], device, compute_hd95=False)
-        cur_md = float(val_sum["whole"][0] + val_sum["core"][0] + val_sum["enh"][0]) / 3.0
-        torch.save(agg_sd, models_dir / f"global_round_{rnd}.pth")
+        cur_md = float(np.mean([val_sum["whole"][0], val_sum["core"][0], val_sum["enh"][0]]))
+        torch.save(global_model.state_dict(), out_dir / "models" / f"global_round_{rnd}.pth")
         if cur_md > best_mean_dice:
             best_mean_dice = cur_md
-            torch.save(agg_sd, models_dir / "best_global_model.pth")
+            torch.save(global_model.state_dict(), out_dir / "models" / "best_global_model.pth")
 
-        logs.append({
-            "round": rnd,
-            "selected": [str(c) for c in selected],
-            "params": n_params,
-            "mb_fp32": round(mb_fp32, 2),
-            "val": val_sum,
-            "mean_dice": round(cur_md, 4),
-            "best_mean_dice": round(best_mean_dice, 4),
-            "time_s": round(time.time() - t0, 2),
-        })
-        with open(log_path, "w") as f:
+        logs.append({"round": rnd, "selected": [str(c) for c in selected], "params": n_params, "mb_fp32": round(mb_fp32, 2), "val": val_sum, "mean_dice": round(cur_md, 4), "best_mean_dice": round(best_mean_dice, 4), "time_s": round(time.time() - t0, 2)})
+        with open(out_dir / "train_logs_fednnunet.json", "w") as f:
             json.dump(logs, f, indent=2)
         print(f"[A14 FednnU-Net] Round {rnd+1:02d}/{ROUNDS} | Fast38={cur_md:.4f} (Best={best_mean_dice:.4f})")
 
