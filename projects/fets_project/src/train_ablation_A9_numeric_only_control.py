@@ -1,16 +1,3 @@
-# src/train_ablation_A9_numeric_only_control.py
-"""
-Ablation A9: Numeric-Only Auxiliary Morphology Regression Control (Without CLIP)
-Addresses Round-2 Reviewer Question 4 & Detailed Comment 2e:
-- Decouples the effect of auxiliary morphological supervision from the benefit of aligning
-  to a 512-D CLIP semantic language space.
-- Directly regresses the standardized 7-D numeric morphology vector
-  m_i = [V_WT, V_TC, V_ET, V_ED, c_x, c_y, c_z] in R^7 from the 128-D SegResNet bottleneck
-  using a matched 2-layer MLP head (128 -> 512 -> 7) with Smooth-L1 + Cosine loss (lambda = 0.1)
-  without using CLIP text embeddings.
-- Saves checkpoints, logs, and paired N=246 Wilcoxon comparisons to experiments/A9/.
-"""
-
 import copy
 import json
 import random
