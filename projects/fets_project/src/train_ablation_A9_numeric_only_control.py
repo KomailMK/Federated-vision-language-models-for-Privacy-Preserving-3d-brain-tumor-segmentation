@@ -1,3 +1,17 @@
+# src/train_ablation_A9_numeric_only_control.py
+"""
+Ablation A9: Numeric-Only Auxiliary Morphology Regression Control (Without CLIP)
+Addresses Round-2 Reviewer Question 4 & Detailed Comment 2e:
+- Decouples the effect of auxiliary morphological supervision from the benefit of aligning
+  to a 512-D CLIP semantic language space.
+- Directly regresses the standardized 7-D numeric morphology vector
+  m_i = [V_WT, V_TC, V_ET, V_ED, c_x, c_y, c_z] in R^7 from the 128-D SegResNet bottleneck
+  using a matched 2-layer MLP head (128 -> 512 -> 7) with Smooth-L1 + Cosine loss (lambda = 0.1)
+  without using CLIP text embeddings.
+- Saves checkpoints, logs, and paired N=246 Wilcoxon comparisons to experiments/A9/.
+"""
+
+import copy
 import json
 import random
 import sys
@@ -51,25 +65,18 @@ def extract_standardized_numeric_targets(preproc_dir: Path, cache_path: Path):
     if cache_path.exists():
         with open(cache_path, "r") as f:
             return json.load(f)
-    keys, rows = [], []
+    raw = {}
     for npz_p in sorted(preproc_dir.glob("*.npz")):
-        with np.load(npz_p) as data:
-            seg = data["seg"]
-        nz = np.nonzero(seg > 0)
-        n_wt = nz[0].size
-        if n_wt > 0:
-            fg = seg[nz]
-            v_wt = n_wt / 1000.0
-            v_et = float(np.count_nonzero((fg == 3) | (fg == 4))) / 1000.0
-            v_tc = float(np.count_nonzero(fg == 1)) / 1000.0 + v_et
-            v_ed = float(np.count_nonzero(fg == 2)) / 1000.0
-            com0, com1, com2 = float(nz[0].mean()), float(nz[1].mean()), float(nz[2].mean())
-        else:
-            v_wt = v_tc = v_et = v_ed = 0.0
-            com0 = com1 = com2 = 64.0
-        keys.append(npz_p.stem)
-        rows.append((v_wt, v_tc, v_et, v_ed, com0, com1, com2))
-    mat = np.asarray(rows, dtype=np.float32)
+        seg = np.load(npz_p)["seg"]
+        v_wt = float(np.sum(seg > 0)) / 1000.0
+        v_tc = float(np.sum(np.isin(seg, [1, 3, 4]))) / 1000.0
+        v_et = float(np.sum(np.isin(seg, [3, 4]))) / 1000.0
+        v_ed = float(np.sum(seg == 2)) / 1000.0
+        coords = np.argwhere(seg > 0)
+        com = coords.mean(axis=0) if len(coords) > 0 else np.array([64.0, 64.0, 64.0])
+        raw[npz_p.stem] = [v_wt, v_tc, v_et, v_ed, float(com[0]), float(com[1]), float(com[2])]
+    keys = list(raw.keys())
+    mat = np.array([raw[k] for k in keys], dtype=np.float32)
     mat_std = (mat - mat.mean(axis=0, keepdims=True)) / (mat.std(axis=0, keepdims=True) + 1e-6)
     out = {k: mat_std[i].tolist() for i, k in enumerate(keys)}
     with open(cache_path, "w") as f:
@@ -87,76 +94,60 @@ def main():
     num_targets = extract_standardized_numeric_targets(PROJECT_ROOT / "data_preproc", out_dir / "A9_numeric_targets_7d.json")
     env = load_fets_env(proj_dim=NUMERIC_DIM, custom_emb_dict=num_targets)
 
-        global_model = make_segresnet(device)
+    global_model = make_segresnet(device)
     num_head = NumericMorphologyHead().to(device)
-    m_loc = make_segresnet(device)
-    h_loc = NumericMorphologyHead().to(device)
-    loc_params = list(m_loc.parameters()) + list(h_loc.parameters())
     crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
 
     client_ids = list(env["mapping"].keys())
-    preproc_str = str(env["preproc_dir"])
-    client_loaders = {
-        cid: DataLoader(
-            BraTSPreprocDataset(env["mapping"][cid], preproc_str, env["emb_map"]),
-            batch_size=1, shuffle=True, pin_memory=use_amp,
-        )
-        for cid in client_ids
-    }
     best_mean_dice = -1.0
     logs = []
-
 
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
         local_models, local_heads, weights = [], [], []
-        global_sd = global_model.state_dict()
-        head_sd = num_head.state_dict()
         t0 = time.time()
 
         for cid in selected:
-            m_loc.load_state_dict(global_sd)
-            h_loc.load_state_dict(head_sd)
+            m_loc = copy.deepcopy(global_model)
+            h_loc = copy.deepcopy(num_head)
             m_loc.train(); h_loc.train()
-            opt = optim.AdamW(loc_params, lr=LR, weight_decay=1e-5)
+            opt = optim.AdamW(list(m_loc.parameters()) + list(h_loc.parameters()), lr=LR, weight_decay=1e-5)
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
             loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
 
-            loader = client_loaders[cid]
-
             for _ in range(LOCAL_EPOCHS):
                 for batch in loader:
-                    x = batch["image"].to(device, dtype=torch.float32, non_blocking=use_amp)
-                    y = format_target_mask(batch["seg"].to(device, non_blocking=use_amp))
-                    target_num = batch["text_emb"].to(device, dtype=torch.float32, non_blocking=use_amp)
+                    x = batch["image"].to(device).float()
+                    y = format_target_mask(batch["seg"].to(device))
+                    target_num = batch["text_emb"].to(device).float()
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", enabled=use_amp):
                         logits, bottleneck = forward_segresnet_with_bottleneck(m_loc, x)
                         seg_loss = crit_seg(logits, y)
                         pred_num = h_loc(bottleneck).float()
                         aux_loss = F.smooth_l1_loss(pred_num, target_num) + (
-                            1.0 - F.cosine_similarity(pred_num, target_num, dim=1, eps=1e-12).mean()
+                            1.0 - (F.normalize(pred_num, dim=1) * F.normalize(target_num, dim=1)).sum(dim=1).mean()
                         ) * 0.5
                         loss = seg_loss + AUX_LAMBDA * aux_loss
                     scaler.scale(loss).backward()
                     scaler.step(opt)
                     scaler.update()
 
-
-            local_models.append({k: v.detach().to("cpu", copy=True) for k, v in m_loc.state_dict().items()})
-            local_heads.append({k: v.detach().to("cpu", copy=True) for k, v in h_loc.state_dict().items()})
+            local_models.append({k: v.detach().cpu().clone() for k, v in m_loc.state_dict().items()})
+            local_heads.append({k: v.detach().cpu().clone() for k, v in h_loc.state_dict().items()})
             weights.append(len(env["mapping"][cid]))
+            if use_amp:
+                torch.cuda.empty_cache()
 
         global_model.load_state_dict(weighted_fedavg(local_models, weights))
         num_head.load_state_dict(weighted_fedavg(local_heads, weights))
 
         val_sum = evaluate_global(global_model, env["val_fast_loader"], device, compute_hd95=False)
-        cur_md = float((val_sum["whole"][0] + val_sum["core"][0] + val_sum["enh"][0]) / 3.0)
-        new_global_sd = global_model.state_dict()
-        torch.save(new_global_sd, out_dir / "models" / f"global_round_{rnd}.pth")
+        cur_md = float(np.mean([val_sum["whole"][0], val_sum["core"][0], val_sum["enh"][0]]))
+        torch.save(global_model.state_dict(), out_dir / "models" / f"global_round_{rnd}.pth")
         if cur_md > best_mean_dice:
             best_mean_dice = cur_md
-            torch.save(new_global_sd, out_dir / "models" / "best_global_model.pth")
+            torch.save(global_model.state_dict(), out_dir / "models" / "best_global_model.pth")
             torch.save(num_head.state_dict(), out_dir / "models" / "best_numeric_head.pth")
 
         logs.append({"round": rnd, "selected": [str(c) for c in selected], "val": val_sum, "mean_dice": round(cur_md, 4), "best_mean_dice": round(best_mean_dice, 4), "time_s": round(time.time() - t0, 2)})
