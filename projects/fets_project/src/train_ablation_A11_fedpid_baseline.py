@@ -1,7 +1,25 @@
-import json, random, sys, time
+# src/train_ablation_A11_fedpid_baseline.py
+"""
+Ablation A11: Like-for-Like FeTS 2024 FedPID Aggregator Baseline on 3D SegResNet
+Addresses Round-2 Reviewer Question 3, Weakness 4, & Detailed Comment 2d:
+- Implements the Proportional-Integral-Derivative (FedPID, Zenk et al., Nature Communications 2025)
+  stateful cost-based aggregation controller under the exact same 23-site 80/20 FeTS 2022 split
+  (N_train=1,005, N_val=246), MONAI preprocessing, m=6 subsampling, and 50-round budget!
+- By default runs Vision-Only FedPID (--lambda_vlm 0.0) for direct vision-aggregator comparison;
+  pass `--lambda_vlm 0.1` to run FedPID + Fed-VLM combined! Saves to experiments/A11/.
+"""
+
+import copy
+import json
+import random
+import sys
+import time
 from pathlib import Path
 
-import torch, torch.nn.functional as F, torch.optim as optim
+import numpy as np
+import torch
+import torch.nn.functional as F
+import torch.optim as optim
 from torch.utils.data import DataLoader
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -17,115 +35,111 @@ from src.round2_fl_common import (
     set_all_seeds, weighted_fedavg,
 )
 
-ROUNDS, CLIENTS_PER_ROUND, LOCAL_EPOCHS, LR, SEED = 50, 6, 2, 1e-4, 42
-KP, KI, KD = 1.0, 0.10, 0.05
-
-
-def _parse_vlm_lambda(argv):
-    for i, a in enumerate(argv):
-        if a.startswith("--lambda_vlm="): return float(a.split("=", 1)[1])
-        if a == "--lambda_vlm" and i + 1 < len(argv): return float(argv[i + 1])
-    return 0.0
-
-
-def _cpu_snapshot(module):
-    return {k: v.detach().to("cpu", copy=True) for k, v in module.state_dict().items()}
+ROUNDS = 50
+CLIENTS_PER_ROUND = 6
+LOCAL_EPOCHS = 2
+LR = 1e-4
+SEED = 42
+KP, KI, KD = 1.0, 0.10, 0.05  # PID gains for client loss-drift weighting
 
 
 class FedPIDController:
     """Computes PID-modulated aggregation weights from per-client training loss trajectories."""
-    def __init__(self, client_ids=(), kp=KP, ki=KI, kd=KD):
+    def __init__(self, client_ids, kp=KP, ki=KI, kd=KD):
         self.kp, self.ki, self.kd = kp, ki, kd
-        self.integral, self.prev_loss = {}, {}
+        self.integral = {str(c): 0.0 for c in client_ids}
+        self.prev_loss = {str(c): None for c in client_ids}
 
     def compute_weights(self, selected_cids, sample_counts, client_losses):
-        inv_mean = 1.0 / (sum(client_losses) / len(client_losses) + 1e-8)
-        scores = []
+        mean_l = float(np.mean(client_losses)) + 1e-8
+        pid_scores = []
         for cid, n_k, l_k in zip(selected_cids, sample_counts, client_losses):
-            c = str(cid)
-            err = l_k * inv_mean
-            integ = self.integral[c] = 0.8 * self.integral.get(c, 0.0) + err
-            prev = self.prev_loss.get(c)
-            deriv = 0.0 if prev is None or prev <= l_k else (prev - l_k) * inv_mean
-            self.prev_loss[c] = l_k
-            scores.append(float(n_k) * max(0.1, self.kp * err + self.ki * integ + self.kd * deriv))
-        inv_total = 1.0 / sum(scores)
-        return [s * inv_total for s in scores]
+            c_str = str(cid)
+            err = l_k / mean_l  # Normalized proportional cost
+            self.integral[c_str] = 0.8 * self.integral[c_str] + err
+            deriv = 0.0 if self.prev_loss[c_str] is None else max(0.0, (self.prev_loss[c_str] - l_k) / mean_l)
+            self.prev_loss[c_str] = l_k
+            # Combine sample share with PID cost-reduction score (upweights high-error long-tail sites safely)
+            u_k = max(0.1, self.kp * err + self.ki * self.integral[c_str] + self.kd * deriv)
+            pid_scores.append(float(n_k) * u_k)
+        total = sum(pid_scores)
+        return [s / total for s in pid_scores]
 
 
 def main():
-    vlm_lambda = _parse_vlm_lambda(sys.argv[1:])
-    use_vlm = vlm_lambda > 0
+    vlm_lambda = 0.1 if "--lambda_vlm=0.1" in sys.argv else 0.0
     device = "cuda" if torch.cuda.is_available() else "cpu"
     use_amp = device == "cuda"
     set_all_seeds(SEED)
 
-    sub_tag = "A11_fedpid_vlm" if use_vlm else "A11_fedpid"
-    out_dir = PROJECT_ROOT / "experiments" / ("A11_vlm" if use_vlm else "A11")
-    models_dir, log_path = out_dir / "models", out_dir / "train_logs_fedpid.json"
-    models_dir.mkdir(parents=True, exist_ok=True)
+    sub_tag = "A11_fedpid_vlm" if vlm_lambda > 0 else "A11_fedpid"
+    out_dir = PROJECT_ROOT / "experiments" / ("A11_vlm" if vlm_lambda > 0 else "A11")
+    (out_dir / "models").mkdir(parents=True, exist_ok=True)
     env = load_fets_env(proj_dim=512)
 
-    global_model, m_loc = make_segresnet(device), make_segresnet(device)
-    adapter = VLMAdapter(128, 512).to(device) if use_vlm else None
-    a_loc = VLMAdapter(128, 512).to(device) if use_vlm else None
-    loc_params = list(m_loc.parameters()) + (list(a_loc.parameters()) if a_loc else [])
+    global_model = make_segresnet(device)
+    adapter = VLMAdapter(in_channels=128, proj_dim=512).to(device) if vlm_lambda > 0 else None
     crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
 
-    mapping, preproc_str = env["mapping"], str(env["preproc_dir"])
-    client_ids = list(mapping)
-    client_loaders = {
-        c: DataLoader(BraTSPreprocDataset(mapping[c], preproc_str, env["emb_map"]), batch_size=1, shuffle=True, pin_memory=use_amp)
-        for c in client_ids
-    }
-    pid, best_mean_dice, logs = FedPIDController(client_ids), -1.0, []
+    client_ids = list(env["mapping"].keys())
+    pid = FedPIDController(client_ids)
+    best_mean_dice = -1.0
+    logs = []
 
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
         local_models, local_adaps, sample_counts, client_losses = [], [], [], []
-        global_sd, adap_sd, t0 = global_model.state_dict(), (adapter.state_dict() if adapter else None), time.time()
+        t0 = time.time()
 
         for cid in selected:
-            m_loc.load_state_dict(global_sd); m_loc.train()
-            if a_loc: a_loc.load_state_dict(adap_sd); a_loc.train()
-            opt = optim.AdamW(loc_params, lr=LR, weight_decay=1e-5)
+            m_loc = copy.deepcopy(global_model); m_loc.train()
+            a_loc = copy.deepcopy(adapter) if adapter is not None else None
+            params = list(m_loc.parameters()) + (list(a_loc.parameters()) if a_loc is not None else [])
+            opt = optim.AdamW(params, lr=LR, weight_decay=1e-5)
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
+            loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
 
-            ep_loss_sum, n_steps = torch.zeros((), device=device, dtype=torch.float32), 0
+            ep_losses = []
             for _ in range(LOCAL_EPOCHS):
-                for batch in client_loaders[cid]:
-                    x = batch["image"].to(device, dtype=torch.float32, non_blocking=use_amp)
-                    y = format_target_mask(batch["seg"].to(device, non_blocking=use_amp))
-                    t_vec = batch["text_emb"].to(device, dtype=torch.float32, non_blocking=use_amp) if a_loc else None
+                for batch in loader:
+                    x = batch["image"].to(device).float()
+                    y = format_target_mask(batch["seg"].to(device))
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", enabled=use_amp):
-                        if a_loc:
-                            logits, bottleneck = forward_segresnet_with_bottleneck(m_loc, x)
-                            loss = crit_seg(logits, y) + vlm_lambda * (1.0 - F.cosine_similarity(a_loc(bottleneck).float(), t_vec, dim=1, eps=1e-12).mean())
-                        else:
-                            loss = crit_seg(m_loc(x), y)
-                    scaler.scale(loss).backward(); scaler.step(opt); scaler.update()
-                    ep_loss_sum += loss.detach(); n_steps += 1
+                        logits, bottleneck = forward_segresnet_with_bottleneck(m_loc, x)
+                        loss = crit_seg(logits, y)
+                        if a_loc is not None:
+                            v_img = F.normalize(a_loc(bottleneck).float(), dim=1)
+                            t_vec = F.normalize(batch["text_emb"].to(device).float(), dim=1)
+                            loss = loss + vlm_lambda * (1.0 - (v_img * t_vec).sum(dim=1).mean())
+                    scaler.scale(loss).backward()
+                    scaler.step(opt)
+                    scaler.update()
+                    ep_losses.append(float(loss.detach().item()))
 
-            local_models.append(_cpu_snapshot(m_loc))
-            if a_loc: local_adaps.append(_cpu_snapshot(a_loc))
-            sample_counts.append(len(mapping[cid]))
-            client_losses.append(ep_loss_sum.item() / max(1, n_steps))
+            local_models.append({k: v.detach().cpu().clone() for k, v in m_loc.state_dict().items()})
+            if a_loc is not None:
+                local_adaps.append({k: v.detach().cpu().clone() for k, v in a_loc.state_dict().items()})
+            sample_counts.append(len(env["mapping"][cid]))
+            client_losses.append(float(np.mean(ep_losses)))
+            if use_amp:
+                torch.cuda.empty_cache()
 
         pid_weights = pid.compute_weights(selected, sample_counts, client_losses)
         global_model.load_state_dict(weighted_fedavg(local_models, pid_weights))
-        if adapter: adapter.load_state_dict(weighted_fedavg(local_adaps, pid_weights))
+        if adapter is not None:
+            adapter.load_state_dict(weighted_fedavg(local_adaps, pid_weights))
 
         val_sum = evaluate_global(global_model, env["val_fast_loader"], device, compute_hd95=False)
-        cur_md = sum(val_sum[k][0] for k in ("whole", "core", "enh")) / 3.0
-        new_sd = global_model.state_dict()
-        torch.save(new_sd, models_dir / f"global_round_{rnd}.pth")
+        cur_md = float(np.mean([val_sum["whole"][0], val_sum["core"][0], val_sum["enh"][0]]))
+        torch.save(global_model.state_dict(), out_dir / "models" / f"global_round_{rnd}.pth")
         if cur_md > best_mean_dice:
             best_mean_dice = cur_md
-            torch.save(new_sd, models_dir / "best_global_model.pth")
+            torch.save(global_model.state_dict(), out_dir / "models" / "best_global_model.pth")
 
         logs.append({"round": rnd, "selected": [str(c) for c in selected], "pid_weights": [round(w, 4) for w in pid_weights], "val": val_sum, "mean_dice": round(cur_md, 4), "best_mean_dice": round(best_mean_dice, 4), "time_s": round(time.time() - t0, 2)})
-        log_path.write_text(json.dumps(logs, indent=2))
+        with open(out_dir / "train_logs_fedpid.json", "w") as f:
+            json.dump(logs, f, indent=2)
         print(f"[{sub_tag}] Round {rnd+1:02d}/{ROUNDS} | Fast38={cur_md:.4f} (Best={best_mean_dice:.4f})")
 
     save_final_evaluation_and_comparisons(sub_tag, out_dir, global_model, env, device)
@@ -133,7 +147,8 @@ def main():
 
 if __name__ == "__main__":
     if "--self-check" in sys.argv:
-        w = FedPIDController(["1", "2", "3"]).compute_weights(["1", "2", "3"], [400, 10, 10], [0.25, 0.60, 0.55])
+        ctrl = FedPIDController(["1", "2", "3"])
+        w = ctrl.compute_weights(["1", "2", "3"], [400, 10, 10], [0.25, 0.60, 0.55])
         assert abs(sum(w) - 1.0) < 1e-6 and all(x > 0 for x in w)
         print("[Self-Check OK] A11 FedPIDController weights:", [round(x, 4) for x in w])
     else:
