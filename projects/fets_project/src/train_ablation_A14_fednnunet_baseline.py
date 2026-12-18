@@ -1,15 +1,3 @@
-# src/train_ablation_A14_fednnunet_baseline.py
-"""
-Ablation A14: Like-for-Like Federated 3D nnU-Net (MONAI DynUNet / FednnU-Net) Baseline
-Addresses Round-2 Reviewer Weakness 5 & Related Work (nnU-Net / FednnU-Net):
-- Trains MONAI's official 3D nnU-Net architecture (DynUNet with 5 resolution stages
-  128^3 -> 64^3 -> 32^3 -> 16^3 -> 8^3, instance normalization, and LeakyReLU) under the
-  exact same 23-institution 80/20 FeTS 2022 split (N_train=1,005, N_val=246), m=6 client
-  subsampling, AdamW/DiceCELoss, and 50-round federated protocol!
-- Logs parameter footprint, per-round MB bandwidth, and paired N=246 Wilcoxon comparisons
-  against both Vision SegResNet Baseline and Flagship DP-Fed-VLM to experiments/A14/.
-"""
-
 import copy
 import json
 import random
