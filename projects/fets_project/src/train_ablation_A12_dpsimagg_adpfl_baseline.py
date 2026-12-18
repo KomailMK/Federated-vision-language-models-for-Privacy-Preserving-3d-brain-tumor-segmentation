@@ -1,3 +1,16 @@
+# src/train_ablation_A12_dpsimagg_adpfl_baseline.py
+"""
+Ablation A12: Whole-Model Central/Adaptive DP-FL Baseline (DP-SimAgg / ADP-FL)
+Addresses Round-2 Reviewer Question 3, Weakness 1/4, & Related Work (DP-SimAgg / ADP-FL):
+- Directly tests on FeTS 2022 what happens when adaptive L2 update clipping + server-side
+  central Gaussian DP noise (DP-SimAgg / ADP-FL) is applied to the ENTIRE 4.71M-parameter
+  3D SegResNet vision backbone (and adapter) vs. Fed-VLM's branch-selective adapter-only DP!
+- Tracks exponential moving median of client backbone update norms (ADP-FL adaptive clipping C^(r))
+  and adds central Gaussian noise N(0, (sigma_dp * C^(r) / m)^2 I) at the server aggregator.
+- Saves checkpoints, logs, and paired N=246 Wilcoxon comparisons to experiments/A12/.
+"""
+
+import copy
 import json
 import math
 import random
@@ -5,7 +18,7 @@ import sys
 import time
 from pathlib import Path
 
-from statistics import median 
+import numpy as np
 import torch
 import torch.nn.functional as F
 import torch.optim as optim
@@ -34,7 +47,6 @@ INIT_CLIP_C = 1.0
 SEED = 42
 
 
-@torch.no_grad()
 def dp_simagg_adaptive_aggregate(global_sd, local_sds, sample_counts, clip_c, sigma_dp):
     """
     Central DP-SimAgg + ADP-FL adaptive clipping:
@@ -52,36 +64,25 @@ def dp_simagg_adaptive_aggregate(global_sd, local_sds, sample_counts, clip_c, si
     unclipped_norms = []
 
     for sd_loc, w_k in zip(local_sds, weights):
-        delta = {k: sd_loc[k] - global_sd[k] for k in float_keys}
-        sq_norm = 0.0
-        for d in delta.values():
-            n_val = torch.linalg.vector_norm(d, dtype=torch.float32).item()
-            sq_norm += n_val * n_val
-        l2 = math.sqrt(sq_norm)
+        delta = {k: (sd_loc[k] - global_sd[k]) for k in float_keys}
+        l2 = math.sqrt(sum((d.float() ** 2).sum().item() for d in delta.values()))
         unclipped_norms.append(l2)
-        scale = w_k / max(1.0, l2 / clip_c)
+        c_fac = max(1.0, l2 / clip_c)
         for k in float_keys:
-            agg_delta[k].add_(delta[k], alpha=scale)
+            agg_delta[k] += (delta[k] / c_fac) * w_k
 
     # Central DP-SimAgg server noise calibrated to worst-case client sensitivity (max_w * clip_c)
     noise_std = sigma_dp * clip_c * max_w
-    new_sd = {}
+    new_sd = copy.deepcopy(global_sd)
     for k in float_keys:
-        acc = agg_delta[k]
-        acc.add_(global_sd[k])
-        if noise_std > 0.0:
-            acc.add_(torch.normal(0.0, noise_std, size=acc.shape, dtype=acc.dtype, device=acc.device))
-        new_sd[k] = acc
-    for k in global_sd:
-        if k not in new_sd:
-            new_sd[k] = local_sds[0][k].clone()
+        noise = torch.normal(0.0, noise_std, size=agg_delta[k].size(), dtype=agg_delta[k].dtype)
+        new_sd[k] = global_sd[k] + agg_delta[k] + noise
+    for k in new_sd.keys():
+        if not new_sd[k].is_floating_point():
+            new_sd[k] = local_sds[0][k]
 
-    next_clip_c = 0.8 * clip_c + 0.2 * max(0.05, float(median(unclipped_norms)))
-    return new_sd, next_clip_c, sum(unclipped_norms) / len(unclipped_norms)
-
-def _cpu_snapshot(module):
-    return {k: v.detach().to("cpu", copy=True) for k, v in module.state_dict().items()}
-
+    next_clip_c = float(0.8 * clip_c + 0.2 * max(0.05, float(np.median(unclipped_norms))))
+    return new_sd, next_clip_c, float(np.mean(unclipped_norms))
 
 
 def main():
@@ -90,30 +91,14 @@ def main():
     set_all_seeds(SEED)
 
     out_dir = PROJECT_ROOT / "experiments" / "A12"
-    models_dir = out_dir / "models"
-    log_path = out_dir / "train_logs_dpsimagg.json"
-    models_dir.mkdir(parents=True, exist_ok=True)
-
+    (out_dir / "models").mkdir(parents=True, exist_ok=True)
+    env = load_fets_env(proj_dim=512)
 
     global_model = make_segresnet(device)
     adapter = VLMAdapter(in_channels=128, proj_dim=512).to(device)
-    g_model_cpu = _cpu_snapshot(global_model)
-    g_adap_cpu = _cpu_snapshot(adapter)
-    m_loc = make_segresnet(device)
-    a_loc = VLMAdapter(in_channels=128, proj_dim=512).to(device)
-    loc_params = list(m_loc.parameters()) + list(a_loc.parameters())
     crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
 
-    mapping = env["mapping"]
     client_ids = list(env["mapping"].keys())
-    preproc_str = str(env["preproc_dir"])
-    client_loaders = { 
-                      
-        cid: DataLoader(BraTSPreprocDataset(mapping[cid], preproc_str, env["emb_map"]), batch_size=1, shuffle=True, pin_memory=use_amp,
-                        )
-        
-        for cid in client_ids
-    }
     clip_c_backbone = INIT_CLIP_C
     clip_c_adapter = INIT_CLIP_C
     best_mean_dice = -1.0
@@ -122,68 +107,57 @@ def main():
     for rnd in range(ROUNDS):
         selected = random.sample(client_ids, min(CLIENTS_PER_ROUND, len(client_ids)))
         local_models, local_adaps, sample_counts = [], [], []
-        global_sd = global_model.state_dict()
-        adap_sd = adapter.state_dict()
         t0 = time.time()
 
         for cid in selected:
-            m_loc.load_state_dict(global_sd); m_loc.train()
-            a_loc.load_state_dict(adap_sd); a_loc.train()
-            opt = optim.AdamW(loc_params, lr=LR, weight_decay=1e-5)
+            m_loc = copy.deepcopy(global_model); m_loc.train()
+            a_loc = copy.deepcopy(adapter); a_loc.train()
+            opt = optim.AdamW(list(m_loc.parameters()) + list(a_loc.parameters()), lr=LR, weight_decay=1e-5)
             scaler = torch.amp.GradScaler("cuda", enabled=use_amp, init_scale=8192.0)
             loader = DataLoader(BraTSPreprocDataset(env["mapping"][cid], str(env["preproc_dir"]), env["emb_map"]), batch_size=1, shuffle=True)
 
             for _ in range(LOCAL_EPOCHS):
-                for batch in client_loaders[cid]:
-                    x = batch["image"].to(device, dtype=torch.float32, non_blocking=use_amp)
-                    y = format_target_mask(batch["seg"].to(device, non_blocking=use_amp))
-                    t_vec = batch["text_emb"].to(device, dtype=torch.float32, non_blocking=use_amp)
+                for batch in loader:
+                    x = batch["image"].to(device).float()
+                    y = format_target_mask(batch["seg"].to(device))
+                    t_vec = F.normalize(batch["text_emb"].to(device).float(), dim=1)
                     opt.zero_grad(set_to_none=True)
                     with torch.amp.autocast("cuda", enabled=use_amp):
                         logits, bottleneck = forward_segresnet_with_bottleneck(m_loc, x)
                         seg_loss = crit_seg(logits, y)
-                        vlm_loss = 1.0 - F.cosine_similarity(a_loc(bottleneck).float(), t_vec, dim=1, eps=1e-12).mean()
-                        loss = seg_loss + VLM_LAMBDA * vlm_loss
+                        v_img = F.normalize(a_loc(bottleneck).float(), dim=1)
+                        loss = seg_loss + VLM_LAMBDA * (1.0 - (v_img * t_vec).sum(dim=1).mean())
                     scaler.scale(loss).backward()
                     scaler.step(opt)
                     scaler.update()
 
-            local_models.append(_cpu_snapshot(m_loc))
-            local_adaps.append(_cpu_snapshot(a_loc))
-            sample_counts.append(len(mapping[cid]))
+            local_models.append({k: v.detach().cpu().clone() for k, v in m_loc.state_dict().items()})
+            local_adaps.append({k: v.detach().cpu().clone() for k, v in a_loc.state_dict().items()})
+            sample_counts.append(len(env["mapping"][cid]))
+            if use_amp:
+                torch.cuda.empty_cache()
 
+        g_model_cpu = {k: v.detach().cpu().clone() for k, v in global_model.state_dict().items()}
+        g_adap_cpu = {k: v.detach().cpu().clone() for k, v in adapter.state_dict().items()}
 
-        g_model_cpu, clip_c_backbone, mean_bn_norm = dp_simagg_adaptive_aggregate(
-            g_model_cpu, local_models, sample_counts, clip_c_backbone, DP_SIGMA
-        )
-        g_adap_cpu, clip_c_adapter, _ = dp_simagg_adaptive_aggregate(
-            g_adap_cpu, local_adaps, sample_counts, clip_c_adapter, DP_SIGMA
-        )
+        new_m_sd, clip_c_backbone, mean_bn_norm = dp_simagg_adaptive_aggregate(g_model_cpu, local_models, sample_counts, clip_c_backbone, DP_SIGMA)
+        new_a_sd, clip_c_adapter, _ = dp_simagg_adaptive_aggregate(g_adap_cpu, local_adaps, sample_counts, clip_c_adapter, DP_SIGMA)
 
-        global_model.load_state_dict(g_model_cpu)
-        adapter.load_state_dict(g_adap_cpu)
+        global_model.load_state_dict(new_m_sd)
+        adapter.load_state_dict(new_a_sd)
 
         val_sum = evaluate_global(global_model, env["val_fast_loader"], device, compute_hd95=False)
-        cur_md = (val_sum["whole"][0] + val_sum["core"][0] + val_sum["enh"][0]) / 3.0
-        torch.save(g_model_cpu, models_dir / f"global_round_{rnd}.pth")
+        cur_md = float(np.mean([val_sum["whole"][0], val_sum["core"][0], val_sum["enh"][0]]))
+        torch.save(global_model.state_dict(), out_dir / "models" / f"global_round_{rnd}.pth")
         if cur_md > best_mean_dice:
             best_mean_dice = cur_md
-            torch.save(g_model_cpu, models_dir / "best_global_model.pth")
-            torch.save(g_adap_cpu, models_dir / "best_adapter.pth")
+            torch.save(global_model.state_dict(), out_dir / "models" / "best_global_model.pth")
+            torch.save(adapter.state_dict(), out_dir / "models" / "best_adapter.pth")
 
-        logs.append({
-            "round": rnd,
-            "selected": [str(c) for c in selected],
-            "clip_c_backbone": round(clip_c_backbone, 4),
-            "mean_backbone_norm": round(mean_bn_norm, 4),
-            "val": val_sum,
-            "mean_dice": round(cur_md, 4),
-            "best_mean_dice": round(best_mean_dice, 4),
-            "time_s": round(time.time() - t0, 2),
-        })
-        log_path.write_text(json.dumps(logs, indent=2))
+        logs.append({"round": rnd, "selected": [str(c) for c in selected], "clip_c_backbone": round(clip_c_backbone, 4), "mean_backbone_norm": round(mean_bn_norm, 4), "val": val_sum, "mean_dice": round(cur_md, 4), "best_mean_dice": round(best_mean_dice, 4), "time_s": round(time.time() - t0, 2)})
+        with open(out_dir / "train_logs_dpsimagg.json", "w") as f:
+            json.dump(logs, f, indent=2)
         print(f"[A12 WholeModel-DPSimAgg/ADPFL] Round {rnd+1:02d}/{ROUNDS} | Fast38={cur_md:.4f} | C_bn={clip_c_backbone:.3f}")
-
 
     save_final_evaluation_and_comparisons("A12_dpsimagg", out_dir, global_model, env, device)
 
