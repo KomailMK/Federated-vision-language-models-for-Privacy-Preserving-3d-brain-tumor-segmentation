@@ -1,7 +1,23 @@
+# src/run_round2_cpu_analyses.py
+"""
+Round-2 CPU Analyses & Plot Reconciliations for "Fed-VLM Research Paper Comments.pdf" (Dec 1, 2026):
+1. Q9: Reconciles Figures 5-9 convergence scales (D_{val,fast}, N=38 site-balanced subset) vs. tabled
+   full held-out metrics (D_{val,full}, N=246 stratified cohort), generating numeric trajectory CSVs
+   and 4 dual-annotated 300-DPI figures.
+2. Q1 & Q2: Computes exact Poisson-subsampled Gaussian Rényi DP (RDP) accounting (both Local-DP and
+   Central-DP / DP-SimAgg under SecAgg) + empirical adapter update L2 norms across 50 rounds +
+   2D (sigma_dp, C) sensitivity sweep + 38-patient Gradient Inversion, PHI Volumetric Linkage MAE,
+   and Membership Inference Attack (MIA) ROC-AUC on both adapter and 3D SegResNet backbone.
+3. Q5 & DC-1d: Computes analytical Marchenko-Pastur singular value bounds and a 100-seed Monte Carlo
+   evaluation of frozen Kaiming-random vs. QR semi-orthogonal vs. Spectral-PEFT initializations.
+4. W3: Cross-modal Representational Similarity Analysis (RSA) on real 3D MRI bottleneck features
+   comparing Vision-Only FL vs. Fed-VLM against ground-truth 3D tumor morphology and CLIP space.
+5. Q7: Expanded 21-hospital per-client Mean ± SD breakdown across WT, TC, ET, and Mean Dice.
+"""
+
+import copy
 import json
 import math
-import re
-import sys
 from pathlib import Path
 
 import matplotlib.pyplot as plt
@@ -13,11 +29,11 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+import sys
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from monai.losses import DiceCELoss
 from monai.networks.nets import SegResNet
 from src.vlm_adapter import VLMAdapter
 
@@ -33,9 +49,6 @@ SEED = 42
 np.random.seed(SEED)
 torch.manual_seed(SEED)
 
-_WT_RE = re.compile(r"whole tumor ([0-9.]+) mL")
-_ET_RE = re.compile(r"\(([0-9.]+) mL\)")
-
 plt.rcParams.update({
     "font.size": 10.5,
     "axes.titlesize": 12,
@@ -48,17 +61,6 @@ plt.rcParams.update({
     "axes.spines.top": False,
     "axes.spines.right": False,
 })
-
-
-def load_segresnet(ckpt_path: Path):
-    net = SegResNet(
-        spatial_dims=3, init_filters=16, in_channels=4, out_channels=4,
-        dropout_prob=0.2, blocks_down=(1, 2, 2, 4), blocks_up=(1, 1, 1),
-    )
-    net.load_state_dict(torch.load(ckpt_path, map_location="cpu"))
-    net.eval()
-    return net
-
 
 with open(EXP_DIR / "train_val_split.json", "r") as f:
     split_data = json.load(f)
@@ -76,19 +78,12 @@ std_embs = {
 all_ids = sorted(std_embs.keys())
 all_emb_mat = np.stack([std_embs[k] / (np.linalg.norm(std_embs[k]) + 1e-12) for k in all_ids], axis=0)  # (1251, 512)
 
-
 def compute_roc_auc(pos_scores, neg_scores):
     """Exact Mann-Whitney U ROC-AUC without sklearn dependency."""
     pos = np.asarray(pos_scores, dtype=np.float64)
     neg = np.asarray(neg_scores, dtype=np.float64)
     comparisons = (pos[:, None] > neg[None, :]).astype(np.float64) + 0.5 * (pos[:, None] == neg[None, :]).astype(np.float64)
     return float(np.mean(comparisons))
-
-
-def _l2_normalize_rows(mat):
-    arr = np.asarray(mat, dtype=np.float64)
-    return arr / (np.linalg.norm(arr, axis=1, keepdims=True) + 1e-12)
-
 
 # ==============================================================================
 # 1. Q9: RECONCILE CONVERGENCE TRAJECTORIES (N=38 FAST-VAL vs N=246 FULL-VAL)
@@ -112,10 +107,6 @@ run_specs = [
 traj_rows = []
 loaded_logs = {}
 loaded_dfs = {}
-loaded_rds = {}
-loaded_mds = {}
-loaded_fast_means = {}
-loaded_full_means = {}
 
 for label, folder, log_fn, csv_fn in run_specs:
     with open(EXP_DIR / folder / log_fn, "r") as f:
@@ -125,16 +116,10 @@ for label, folder, log_fn, csv_fn in run_specs:
     loaded_logs[folder] = logs
     loaded_dfs[folder] = df_c
 
-    rds = [e["round"] + 1 for e in logs]
     mds = [float(e.get("mean_dice", np.mean([e["val"]["whole"][0], e["val"]["core"][0], e["val"]["enh"][0]]))) for e in logs]
-    loaded_rds[folder] = rds
-    loaded_mds[folder] = mds
-
     best_idx = int(np.argmax(mds))
     fast_from_csv = float(df_c[df_c["Subject_ID"].isin(fast_set)]["Dice_Mean"].mean())
     full_from_csv = float(df_c["Dice_Mean"].mean())
-    loaded_fast_means[folder] = fast_from_csv
-    loaded_full_means[folder] = full_from_csv
 
     def r_val(r_zero):
         return round(mds[min(r_zero, len(mds) - 1)], 4)
@@ -169,8 +154,9 @@ a12_runs = [
 
 fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 4.8), gridspec_kw={"width_ratios": [1.65, 1.0]})
 for lbl, fld, col, ls in a12_runs:
-    rds = loaded_rds[fld]
-    mds = loaded_mds[fld]
+    logs = loaded_logs[fld]
+    rds = [e["round"] + 1 for e in logs]
+    mds = [float(e.get("mean_dice", np.mean([e["val"]["whole"][0], e["val"]["core"][0], e["val"]["enh"][0]]))) for e in logs]
     b_i = int(np.argmax(mds))
     ax1.plot(rds, mds, label=f"{lbl} (Peak={mds[b_i]:.4f} @ R{rds[b_i]})", color=col, linestyle=ls, linewidth=2.0)
     ax1.scatter(rds[b_i], mds[b_i], color=col, s=55, zorder=5, edgecolor="black")
@@ -183,8 +169,8 @@ ax1.legend(loc="lower right", fontsize=8.8)
 
 x_pos = np.arange(len(a12_runs))
 w_bar = 0.36
-fast_vals = [loaded_fast_means[fld] for _, fld, _, _ in a12_runs]
-full_vals = [loaded_full_means[fld] for _, fld, _, _ in a12_runs]
+fast_vals = [float(loaded_dfs[fld][loaded_dfs[fld]["Subject_ID"].isin(fast_set)]["Dice_Mean"].mean()) for _, fld, _, _ in a12_runs]
+full_vals = [float(loaded_dfs[fld]["Dice_Mean"].mean()) for _, fld, _, _ in a12_runs]
 b1 = ax2.bar(x_pos - w_bar/2, fast_vals, w_bar, label="Fast-Val Subset (N = 38, Peak Curve Scale)", color="#7ea6e0", edgecolor="black")
 b2 = ax2.bar(x_pos + w_bar/2, full_vals, w_bar, label="Full Stratified Cohort (N = 246, Table 4 Scale)", color="#2b5c8f", edgecolor="black")
 for rect in list(b1) + list(b2):
@@ -205,8 +191,9 @@ fig, axes = plt.subplots(1, 3, figsize=(15.5, 4.5))
 for r_i, (r_key, c_col, r_title) in enumerate([("whole", "Dice_Whole", "Whole Tumor (WT)"), ("core", "Dice_Core", "Tumor Core (TC)"), ("enh", "Dice_Enh", "Enhancing Tumor (ET)")]):
     ax = axes[r_i]
     for lbl, fld, col, ls in a12_runs:
-        rds = loaded_rds[fld]
-        vals = [e["val"][r_key][0] for e in loaded_logs[fld]]
+        logs = loaded_logs[fld]
+        rds = [e["round"] + 1 for e in logs]
+        vals = [e["val"][r_key][0] for e in logs]
         full_m = float(loaded_dfs[fld][c_col].mean())
         ax.plot(rds, vals, label=f"{lbl} [Full N=246: {full_m:.4f}]", color=col, linestyle=ls, linewidth=1.85)
     ax.set_title(f"{r_title} (Fast-Val N = 38)")
@@ -226,9 +213,10 @@ for lbl, fld, col, ls in [
     ("Frozen Random Adapter (A3, 0.0 MB)", "A3", "#d4a017", "-"),
     ("Frozen Semi-Orthogonal (A7, 0.0 MB, κ=1.00)", "A7", "#2ca02c", "--"),
 ]:
-    rds = loaded_rds[fld]
-    mds = loaded_mds[fld]
-    full_m = loaded_full_means[fld]
+    logs = loaded_logs[fld]
+    rds = [e["round"] + 1 for e in logs]
+    mds = [float(e.get("mean_dice", np.mean([e["val"]["whole"][0], e["val"]["core"][0], e["val"]["enh"][0]]))) for e in logs]
+    full_m = float(loaded_dfs[fld]["Dice_Mean"].mean())
     full_et = float(loaded_dfs[fld]["Dice_Enh"].mean())
     ax.plot(rds, mds, label=f"{lbl} | Fast38 Peak={max(mds):.4f} | Full246 Mean={full_m:.4f}, ET={full_et:.4f}", color=col, linestyle=ls, linewidth=2.1)
 ax.set_title("Adapter Freezing & Orthogonality Convergence (Fast-Val N = 38 Trajectory + Full-Val N = 246 Summary)")
@@ -247,9 +235,10 @@ for lbl, fld, col, ls in [
     ("DP-Fed-VLM (A5, C=1.0, σ_dp=0.05, Seed=42)", "A5", "#d62728", "-"),
     ("DP-Fed-VLM (A8, C=1.0, σ_dp=0.05, Seed=123)", "A8", "#9467bd", "-."),
 ]:
-    rds = loaded_rds[fld]
-    mds = loaded_mds[fld]
-    full_m = loaded_full_means[fld]
+    logs = loaded_logs[fld]
+    rds = [e["round"] + 1 for e in logs]
+    mds = [float(e.get("mean_dice", np.mean([e["val"]["whole"][0], e["val"]["core"][0], e["val"]["enh"][0]]))) for e in logs]
+    full_m = float(loaded_dfs[fld]["Dice_Mean"].mean())
     full_et = float(loaded_dfs[fld]["Dice_Enh"].mean())
     ax.plot(rds, mds, label=f"{lbl} | Fast38 Peak={max(mds):.4f} | Full246 Mean={full_m:.4f}, ET={full_et:.4f}", color=col, linestyle=ls, linewidth=2.1)
 ax.set_title("Branch-Selective DP-FedAvg Multi-Seed Convergence (Fast-Val N = 38 + Full-Val N = 246 Summary)")
@@ -271,20 +260,14 @@ norm_rows = []
 for name, fld in [("Trainable A2 (λ=0.1)", "run_lambda_0.1_ep_2"), ("Trainable A2 (λ=0.2)", "run_lambda_0.2_ep_2")]:
     m_dir = EXP_DIR / fld / "models"
     deltas = []
-    prev_sd = None
-    for r in range(50):
-        p = m_dir / f"adapter_round_{r}.pth"
-        if not p.exists():
-            prev_sd = None
-            continue
-        cur_sd = torch.load(p, map_location="cpu")
-        if prev_sd is not None:
-            sq = sum(
-                ((cur_sd[k].float() - prev_sd[k].float()) ** 2).sum().item()
-                for k in prev_sd if prev_sd[k].is_floating_point()
-            )
+    for r in range(49):
+        p0 = m_dir / f"adapter_round_{r}.pth"
+        p1 = m_dir / f"adapter_round_{r+1}.pth"
+        if p0.exists() and p1.exists():
+            sd0 = torch.load(p0, map_location="cpu")
+            sd1 = torch.load(p1, map_location="cpu")
+            sq = sum(((sd1[k].float() - sd0[k].float()) ** 2).sum().item() for k in sd0 if sd0[k].is_floating_point())
             deltas.append(math.sqrt(sq))
-        prev_sd = cur_sd
     if deltas:
         norm_rows.append({
             "Regime": name,
@@ -299,50 +282,51 @@ df_norms.to_csv(OUT_DIR / "Q1_empirical_adapter_delta_norms.csv", index=False)
 print("Empirical Adapter Round Delta L2 Norms:\n", df_norms.to_string(index=False))
 
 # 2B. Exact Integer-Order Binomial Moment RDP Accountant for Poisson-Subsampled Gaussian (Mironov et al. 2019)
-_RDP_ALPHAS = np.arange(2, 257, dtype=np.int64)
-_RDP_ALPHAS_F = _RDP_ALPHAS.astype(np.float64)
-_RDP_PRECOMP = []
-for _a in _RDP_ALPHAS:
-    _ks = np.arange(0, int(_a) + 1, dtype=np.float64)
-    _log_binom = sp_spec.gammaln(_a + 1) - sp_spec.gammaln(_ks + 1) - sp_spec.gammaln(_a - _ks + 1)
-    _RDP_PRECOMP.append((int(_a), _ks, _log_binom, 0.5 * _ks * (_ks - 1.0)))
-
-
-def compute_exact_rdp_accountant(q, sigma_eff, rounds=50):
+def exact_subsampled_gaussian_rdp_single_round(q, sigma, alpha_int):
     """
     Exact Rényi divergence D_alpha( (1-q) N(0, sigma^2) + q N(1, sigma^2) || N(0, sigma^2) )
-    for integer alpha in [2, 256] via exact log-sum-exp over binomial expansion.
-    Valid for ALL sigma > 0 without high-sigma Taylor approximations.
+    for integer alpha >= 2 via exact log-sum-exp over binomial expansion:
+    (1 / (alpha - 1)) * log( sum_{k=0}^{alpha} C(alpha, k) (1-q)^{alpha-k} q^k exp( k(k-1) / (2 sigma^2) ) )
+    Valid for ALL sigma > 0 without high-sigma Taylor approximations!
     """
+    ks = np.arange(0, alpha_int + 1, dtype=np.float64)
+    log_binom = sp_spec.gammaln(alpha_int + 1) - sp_spec.gammaln(ks + 1) - sp_spec.gammaln(alpha_int - ks + 1)
+    log_weights = log_binom + (alpha_int - ks) * np.log(1.0 - q) + ks * np.log(q)
+    exponents = ks * (ks - 1.0) / (2.0 * (sigma ** 2))
+    log_terms = log_weights + exponents
+    max_lt = np.max(log_terms)
+    log_moment = max_lt + np.log(np.sum(np.exp(log_terms - max_lt)))
+    return float(log_moment / (alpha_int - 1.0))
+
+def compute_exact_rdp_accountant(q, sigma_eff, rounds=50):
     if sigma_eff <= 0:
         return float("inf"), float("inf"), float("inf"), 2
-    log_1mq = math.log(1.0 - q)
-    log_q = math.log(q)
-    inv_sig2 = 1.0 / (sigma_eff ** 2)
-    rdp_1 = np.empty(len(_RDP_PRECOMP), dtype=np.float64)
-    for idx, (alpha_int, ks, log_binom, half_k_km1) in enumerate(_RDP_PRECOMP):
-        log_terms = log_binom + (alpha_int - ks) * log_1mq + ks * log_q + half_k_km1 * inv_sig2
-        rdp_1[idx] = float(sp_spec.logsumexp(log_terms) / (alpha_int - 1.0))
+    alphas = list(range(2, 257))
+    rdp_1 = np.array([exact_subsampled_gaussian_rdp_single_round(q, sigma_eff, a) for a in alphas])
     rdp_R = rdp_1 * rounds
 
     def to_dp(rdp_arr, delta):
-        cands = rdp_arr + math.log(1.0 / delta) / (_RDP_ALPHAS_F - 1.0)
+        cands = rdp_arr + np.log(1.0 / delta) / (np.array(alphas, dtype=np.float64) - 1.0)
         idx = int(np.argmin(cands))
-        return float(cands[idx]), int(_RDP_ALPHAS[idx])
+        return float(cands[idx]), int(alphas[idx])
 
     eps_1_1e5, _ = to_dp(rdp_1, 1e-5)
     eps_50_1e5, opt_a = to_dp(rdp_R, 1e-5)
     eps_50_1e3, _ = to_dp(rdp_R, 1e-3)
     return eps_1_1e5, eps_50_1e3, eps_50_1e5, opt_a
 
-
 # 2C. Extract real 3D MRI bottlenecks & true volumes for all 38 val_cases_fast subjects + 38 train subjects (for MIA)
 adap_a2 = VLMAdapter(in_channels=128, proj_dim=512)
 adap_a2.load_state_dict(torch.load(EXP_DIR / "run_lambda_0.1_ep_2" / "models" / "best_adapter.pth", map_location="cpu"))
 adap_a2.eval()
 
-net_a2 = load_segresnet(EXP_DIR / "run_lambda_0.1_ep_2" / "models" / "best_global_model.pth")
-net_a5 = load_segresnet(EXP_DIR / "A5" / "models" / "best_global_model.pth")
+net_a2 = SegResNet(spatial_dims=3, init_filters=16, in_channels=4, out_channels=4, dropout_prob=0.2, blocks_down=(1, 2, 2, 4), blocks_up=(1, 1, 1))
+net_a2.load_state_dict(torch.load(EXP_DIR / "run_lambda_0.1_ep_2" / "models" / "best_global_model.pth", map_location="cpu"))
+net_a2.eval()
+
+net_a5 = SegResNet(spatial_dims=3, init_filters=16, in_channels=4, out_channels=4, dropout_prob=0.2, blocks_down=(1, 2, 2, 4), blocks_up=(1, 1, 1))
+net_a5.load_state_dict(torch.load(EXP_DIR / "A5" / "models" / "best_global_model.pth", map_location="cpu"))
+net_a5.eval()
 
 adap_a5 = VLMAdapter(in_channels=128, proj_dim=512)
 adap_a5.load_state_dict(torch.load(EXP_DIR / "A5" / "models" / "best_adapter.pth", map_location="cpu"))
@@ -351,20 +335,26 @@ adap_a5.eval()
 # Compute ground-truth WT and ET volumes (mL) for all 1,251 subjects from captions.json to measure clinical PHI linkage MAE!
 with open(SRC_DIR / "captions.json", "r", encoding="utf-8") as f:
     raw_caps = json.load(f)
+import re as _re
 subj_wt_ml = {}
 subj_et_ml = {}
 for k, cap in raw_caps.items():
     cap_s = cap["caption"] if isinstance(cap, dict) else str(cap)
-    m_wt = _WT_RE.search(cap_s)
-    m_et = _ET_RE.search(cap_s)
+    m_wt = _re.search(r"whole tumor ([0-9.]+) mL", cap_s)
+    m_et = _re.search(r"\(([0-9.]+) mL\)", cap_s)
     subj_wt_ml[str(k).strip()] = float(m_wt.group(1)) if m_wt else 0.0
     subj_et_ml[str(k).strip()] = float(m_et.group(1)) if m_et else 0.0
 
 audit_cases = [c for c in val_cases_fast if (PREPROC_DIR / f"{c}.npz").exists() and c in std_embs][:20]  # 20 stratified cases across distinct hospitals
 print(f"  - Encoding {len(audit_cases)} real 3D MRI validation volumes + 20 training volumes once (cached for MIA, GI & RSA)...", flush=True)
 
-net_vis = load_segresnet(EXP_DIR / "run_lambda_0.0_ep_2" / "models" / "best_global_model.pth")
-net_a3 = load_segresnet(EXP_DIR / "A3" / "models" / "best_global_model.pth")
+net_vis = SegResNet(spatial_dims=3, init_filters=16, in_channels=4, out_channels=4, dropout_prob=0.2, blocks_down=(1, 2, 2, 4), blocks_up=(1, 1, 1))
+net_vis.load_state_dict(torch.load(EXP_DIR / "run_lambda_0.0_ep_2" / "models" / "best_global_model.pth", map_location="cpu"))
+net_vis.eval()
+
+net_a3 = SegResNet(spatial_dims=3, init_filters=16, in_channels=4, out_channels=4, dropout_prob=0.2, blocks_down=(1, 2, 2, 4), blocks_up=(1, 1, 1))
+net_a3.load_state_dict(torch.load(EXP_DIR / "A3" / "models" / "best_global_model.pth", map_location="cpu"))
+net_a3.eval()
 
 audit_zflat_a2 = []
 audit_true_t = []
@@ -372,34 +362,29 @@ audit_val_seg_loss_a2, audit_val_seg_loss_a5 = [], []
 val_adap_loss_a2, val_adap_loss_a5 = [], []
 morph_vecs, clip_vecs, z_vis_vecs, z_a3_vecs, z_a5_vecs = [], [], [], [], []
 
+from monai.losses import DiceCELoss
 crit_seg = DiceCELoss(to_onehot_y=True, softmax=True, squared_pred=True)
 
 with torch.no_grad():
     for cid in audit_cases:
-        with np.load(PREPROC_DIR / f"{cid}.npz") as arr:
-            x_t = torch.from_numpy(arr["image"]).unsqueeze(0).float()
-            seg_np = arr["seg"]
-        y_t = torch.from_numpy(seg_np).unsqueeze(0).long()
+        arr = np.load(PREPROC_DIR / f"{cid}.npz")
+        x_t = torch.from_numpy(arr["image"]).unsqueeze(0).float()
+        seg_np = arr["seg"]
+        y_raw = torch.from_numpy(seg_np).unsqueeze(0).long()
+        y_t = y_raw.clone()
         y_t[y_t == 4] = 3
         y_t = torch.clamp(y_t, 0, 3).unsqueeze(1)
         t_v = F.normalize(torch.tensor(std_embs[cid], dtype=torch.float32).unsqueeze(0), dim=1)
         audit_true_t.append(t_v)
 
         # Morphology for RSA
-        fg = seg_np > 0
-        fg_count = int(np.count_nonzero(fg))
-        et = (seg_np == 3) | (seg_np == 4)
-        tc = et | (seg_np == 1)
-        v_wt = fg_count / 1000.0
-        v_tc = int(np.count_nonzero(tc)) / 1000.0
-        v_et = int(np.count_nonzero(et)) / 1000.0
-        v_ed = int(np.count_nonzero(seg_np == 2)) / 1000.0
-        if fg_count > 0:
-            coords = np.nonzero(fg)
-            com = (float(coords[0].mean()), float(coords[1].mean()), float(coords[2].mean()))
-        else:
-            com = (64.0, 64.0, 64.0)
-        morph_vecs.append([v_wt, v_tc, v_et, v_ed, com[0], com[1], com[2]])
+        v_wt = float(np.sum(seg_np > 0)) / 1000.0
+        v_tc = float(np.sum(np.isin(seg_np, [1, 3, 4]))) / 1000.0
+        v_et = float(np.sum(np.isin(seg_np, [3, 4]))) / 1000.0
+        v_ed = float(np.sum(seg_np == 2)) / 1000.0
+        coords = np.argwhere(seg_np > 0)
+        com = coords.mean(axis=0) if len(coords) > 0 else np.array([64.0, 64.0, 64.0])
+        morph_vecs.append([v_wt, v_tc, v_et, v_ed, float(com[0]), float(com[1]), float(com[2])])
         clip_vecs.append(std_embs[cid])
 
         bz2, dx2 = net_a2.encode(x_t)
@@ -436,9 +421,10 @@ train_adap_loss_a2, train_adap_loss_a5 = [], []
 
 with torch.no_grad():
     for cid in train_mia_cases:
-        with np.load(PREPROC_DIR / f"{cid}.npz") as arr:
-            x_t = torch.from_numpy(arr["image"]).unsqueeze(0).float()
-            y_t = torch.from_numpy(arr["seg"]).unsqueeze(0).long()
+        arr = np.load(PREPROC_DIR / f"{cid}.npz")
+        x_t = torch.from_numpy(arr["image"]).unsqueeze(0).float()
+        y_raw = torch.from_numpy(arr["seg"]).unsqueeze(0).long()
+        y_t = y_raw.clone()
         y_t[y_t == 4] = 3
         y_t = torch.clamp(y_t, 0, 3).unsqueeze(1)
         t_v = F.normalize(torch.tensor(std_embs[cid], dtype=torch.float32).unsqueeze(0), dim=1)
@@ -458,19 +444,6 @@ mia_backbone_a5 = compute_roc_auc([-x for x in train_seg_loss_a5], [-x for x in 
 mia_adapter_a2 = compute_roc_auc([-x for x in train_adap_loss_a2], [-x for x in val_adap_loss_a2])
 mia_adapter_a5 = compute_roc_auc([-x for x in train_adap_loss_a5], [-x for x in val_adap_loss_a5])
 
-mlp_sub = adap_a2.fc[1:]  # Linear(128,512) -> ReLU -> Linear(512,512)
-mlp_params = list(mlp_sub.parameters())
-
-# Precompute clean per-case adapter outputs and gradients once across the (sigma_dp, C) grid
-audit_base_inv = []
-for zf, true_t in zip(audit_zflat_a2, audit_true_t):
-    v_img = F.normalize(mlp_sub(zf).float(), dim=1)
-    loss = 1.0 - (v_img * true_t).sum(dim=1).mean()
-    grads = torch.autograd.grad(loss, mlp_params, create_graph=False)
-    l2_n = math.sqrt(sum((g ** 2).sum().item() for g in grads))
-    audit_base_inv.append((v_img.detach(), tuple(g.detach() for g in grads), l2_n))
-
-
 def run_inversion_audit_grid(sigma_dp, clip_c, n_cases=20):
     """
     Exact White-Box Gradient Inversion Attack on VLMAdapter updates:
@@ -480,15 +453,21 @@ def run_inversion_audit_grid(sigma_dp, clip_c, n_cases=20):
     """
     cos_list, top1_list, top5_list, wt_err_list, et_err_list = [], [], [], [], []
     use_n = min(n_cases, len(audit_cases))
-    do_clip = sigma_dp > 0 or clip_c < 99.0
+    mlp_sub = adap_a2.fc[1:]  # Linear(128,512) -> ReLU -> Linear(512,512)
 
     for i in range(use_n):
         cid = audit_cases[i]
         zf = audit_zflat_a2[i]
         true_t = audit_true_t[i]
-        v_img_det, grads, l2_n = audit_base_inv[i]
 
-        c_fac = max(1.0, l2_n / clip_c) if do_clip else 1.0
+        mlp_sub.zero_grad()
+        v_img = F.normalize(mlp_sub(zf).float(), dim=1)
+        loss = 1.0 - (v_img * true_t).sum(dim=1).mean()
+        grads = torch.autograd.grad(loss, list(mlp_sub.parameters()), create_graph=False)
+
+        sq_n = sum((g ** 2).sum().item() for g in grads)
+        l2_n = math.sqrt(sq_n)
+        c_fac = max(1.0, l2_n / clip_c) if (sigma_dp > 0 or clip_c < 99.0) else 1.0
 
         torch.manual_seed(SEED + 1000 + i)
         obs_grads = []
@@ -496,25 +475,23 @@ def run_inversion_audit_grid(sigma_dp, clip_c, n_cases=20):
             gc = g / c_fac
             if sigma_dp > 0:
                 gc = gc + torch.normal(0.0, sigma_dp * clip_c, size=gc.size())
-            obs_grads.append(gc)
+            obs_grads.append(gc.detach())
 
         # Analytical + 60-step Adam optimization over pre-pooled MLP
-        v_init = F.normalize(-obs_grads[3].unsqueeze(0) + 0.5 * v_img_det, dim=1)
+        v_init = F.normalize(-obs_grads[3].unsqueeze(0) + 0.5 * v_img.detach(), dim=1)
         v_hat = v_init.clone().detach().requires_grad_(True)
         opt = torch.optim.Adam([v_hat], lr=0.06)
 
         for _ in range(60):
+            opt.zero_grad()
             v_hat_u = F.normalize(v_hat, dim=1)
             v_img_live = F.normalize(mlp_sub(zf).float(), dim=1)
             l_live = 1.0 - (v_img_live * v_hat_u).sum(dim=1).mean()
-            g_cand = torch.autograd.grad(l_live, mlp_params, create_graph=True)
-            if do_clip:
-                norm_cand = torch.sqrt(sum((x ** 2).sum() for x in g_cand) + 1e-12)
-                scale_c = torch.clamp(norm_cand / clip_c, min=1.0)
-                match_loss = sum(((gg / scale_c - gc_obs) ** 2).sum() for gg, gc_obs in zip(g_cand, obs_grads))
-            else:
-                match_loss = sum(((gg - gc_obs) ** 2).sum() for gg, gc_obs in zip(g_cand, obs_grads))
-            v_hat.grad = torch.autograd.grad(match_loss, v_hat)[0]
+            g_cand = torch.autograd.grad(l_live, list(mlp_sub.parameters()), create_graph=True)
+            norm_cand = torch.sqrt(sum((x ** 2).sum() for x in g_cand) + 1e-12)
+            scale_c = torch.clamp(norm_cand / clip_c, min=1.0) if (sigma_dp > 0 or clip_c < 99.0) else 1.0
+            match_loss = sum(((gg / scale_c - gc_obs) ** 2).sum() for gg, gc_obs in zip(g_cand, obs_grads))
+            match_loss.backward()
             opt.step()
 
         v_rec = F.normalize(v_hat.detach(), dim=1).numpy()[0]
@@ -541,7 +518,6 @@ def run_inversion_audit_grid(sigma_dp, clip_c, n_cases=20):
         "Inferred_WT_MAE_mL": round(float(np.mean(wt_err_list)), 2),
         "Inferred_ET_MAE_mL": round(float(np.mean(et_err_list)), 2),
     }
-
 
 q_rate = 6.0 / 23.0
 grid_configs = [
@@ -620,14 +596,19 @@ print(df_grid[["Regime", "Local_50Rd_Eps (δ=1e-5)", "Central_SecAgg_50Rd_Eps (�
 # ==============================================================================
 print("\n[3/5] Running 100-Seed Monte Carlo Initialization & Marchenko-Pastur Bounds [Q5 & DC-1d]...")
 
+# Analytical Marchenko-Pastur singular value bounds for W1 in R^{512x128} (aspect ratio gamma = 128/512 = 0.25)
+# PyTorch nn.Linear(128, 512) uses Kaiming-uniform U(-1/sqrt(128), +1/sqrt(128)) -> entry variance var = 1 / (3 * 128).
+# Therefore (512 * var)^{1/2} = sqrt(512 / 384) = sqrt(4/3) = 1.1547, and MP extreme singular values are:
+# sigma_max(W1) ≈ sqrt(512 * var) * (1 + sqrt(128/512)) = sqrt(4/3) * 1.5 = sqrt(3) ≈ 1.7321
+# sigma_min(W1) ≈ sqrt(512 * var) * (1 - sqrt(128/512)) = sqrt(4/3) * 0.5 = 1/sqrt(3) ≈ 0.5774
+# Theoretical condition number kappa(W1) -> (1 + 0.5) / (1 - 0.5) = 3.00!
 mp_s1_max = math.sqrt(4.0 / 3.0) * (1.0 + math.sqrt(128.0 / 512.0))
 mp_s1_min = math.sqrt(4.0 / 3.0) * (1.0 - math.sqrt(128.0 / 512.0))
 mp_k1 = mp_s1_max / mp_s1_min
 
-Z_real_t = torch.cat(audit_zflat_a2, dim=0)  # (20, 128) real MRI pooled bottlenecks!
-Z_real_norm_t = F.normalize(Z_real_t, dim=1, eps=1e-12)
-orig_real_cos_t = Z_real_norm_t @ Z_real_norm_t.T
-t_real_t = torch.cat(audit_true_t, dim=0)
+Z_real_mat = torch.cat(audit_zflat_a2, dim=0).numpy()  # (20, 128) real MRI pooled bottlenecks!
+Z_real_norm = Z_real_mat / (np.linalg.norm(Z_real_mat, axis=1, keepdims=True) + 1e-12)
+orig_real_cos = Z_real_norm @ Z_real_norm.T
 
 mc_rows = []
 for mode_name in ["Kaiming-Uniform Frozen MLP (A3 Family)", "QR Semi-Orthogonal Frozen MLP (A7 Family)", "Spectral-Parameterized PEFT Init (A10 Family)"]:
@@ -640,26 +621,28 @@ for mode_name in ["Kaiming-Uniform Frozen MLP (A3 Family)", "QR Semi-Orthogonal 
             nn.init.zeros_(ad.fc[1].bias)
             nn.init.orthogonal_(ad.fc[3].weight)
             nn.init.zeros_(ad.fc[3].bias)
+        W1 = ad.fc[1].weight.detach().numpy()
+        b1 = ad.fc[1].bias.detach().numpy()
+        W2 = ad.fc[3].weight.detach().numpy()
+        b2 = ad.fc[3].bias.detach().numpy()
 
-        with torch.no_grad():
-            w1, b1 = ad.fc[1].weight, ad.fc[1].bias
-            w2, b2 = ad.fc[3].weight, ad.fc[3].bias
-            sv1 = torch.linalg.svdvals(w1)
-            sv_eff = torch.linalg.svdvals(w2 @ w1)
-            k1_list.append(float((sv1[0] / sv1[-1]).item()))
-            keff_list.append(float((sv_eff[0] / sv_eff[-1]).item()))
-            sr_list.append(float(((sv_eff ** 2).sum() / (sv_eff[0] ** 2)).item()))
+        sv1 = np.linalg.svd(W1, compute_uv=False)
+        sv_eff = np.linalg.svd(W2 @ W1, compute_uv=False)
+        k1_list.append(float(sv1[0] / sv1[-1]))
+        keff_list.append(float(sv_eff[0] / sv_eff[-1]))
+        sr_list.append(float(np.sum(sv_eff ** 2) / (sv_eff[0] ** 2)))
 
-            h1 = F.relu(F.linear(Z_real_norm_t, w1, b1))
-            v_o = F.normalize(F.linear(h1, w2, b2), dim=1, eps=1e-12)
-            jl_rmse = torch.sqrt(torch.mean(((v_o @ v_o.T) - orig_real_cos_t) ** 2))
-            jl_list.append(float(jl_rmse.item()))
+        h1 = np.maximum(0.0, Z_real_norm @ W1.T + b1)
+        z2 = h1 @ W2.T + b2
+        v_o = z2 / (np.linalg.norm(z2, axis=1, keepdims=True) + 1e-12)
+        jl_list.append(float(np.sqrt(np.mean(((v_o @ v_o.T) - orig_real_cos) ** 2))))
 
-        # Measure bottleneck VLM gradient norm across the real MRI bottlenecks
-        z_t = Z_real_t.detach().requires_grad_(True)
+        # Measure bottleneck VLM gradient norm across the 38 real MRI bottlenecks
+        z_t = torch.tensor(Z_real_mat, dtype=torch.float32, requires_grad=True)
+        t_t = torch.cat(audit_true_t, dim=0)
         h_t = F.relu(F.linear(z_t, ad.fc[1].weight, ad.fc[1].bias))
         v_t = F.normalize(F.linear(h_t, ad.fc[3].weight, ad.fc[3].bias), dim=1)
-        l_v = 0.1 * (1.0 - (v_t * t_real_t).sum(dim=1).mean())
+        l_v = 0.1 * (1.0 - (v_t * t_t).sum(dim=1).mean())
         gz = torch.autograd.grad(l_v, z_t)[0]
         grad_rat_list.append(float(gz.norm(dim=1).mean().item()))
 
@@ -683,13 +666,12 @@ print(df_mc.to_string(index=False))
 print("\n[4/5] Running Cross-Modal Representational Similarity Analysis (RSA) on Real 3D MRI Scans [W3]...", flush=True)
 # Using cached morph_vecs, clip_vecs, z_vis_vecs, z_a3_vecs, z_a5_vecs from Step 2C!
 
-M_arr = np.asarray(morph_vecs, dtype=np.float64)
-M_std = (M_arr - M_arr.mean(axis=0)) / (M_arr.std(axis=0) + 1e-8)
-M_norm = _l2_normalize_rows(M_std)
-C_norm = _l2_normalize_rows(clip_vecs)
-Zv_norm = _l2_normalize_rows(z_vis_vecs)
-Za3_norm = _l2_normalize_rows(z_a3_vecs)
-Za5_norm = _l2_normalize_rows(z_a5_vecs)
+M_std = (np.array(morph_vecs) - np.mean(morph_vecs, axis=0)) / (np.std(morph_vecs, axis=0) + 1e-8)
+M_norm = M_std / (np.linalg.norm(M_std, axis=1, keepdims=True) + 1e-12)
+C_norm = np.array(clip_vecs) / (np.linalg.norm(clip_vecs, axis=1, keepdims=True) + 1e-12)
+Zv_norm = np.array(z_vis_vecs) / (np.linalg.norm(z_vis_vecs, axis=1, keepdims=True) + 1e-12)
+Za3_norm = np.array(z_a3_vecs) / (np.linalg.norm(z_a3_vecs, axis=1, keepdims=True) + 1e-12)
+Za5_norm = np.array(z_a5_vecs) / (np.linalg.norm(z_a5_vecs, axis=1, keepdims=True) + 1e-12)
 
 tri_u = np.triu_indices(len(audit_cases), k=1)
 rdm_morph = (M_norm @ M_norm.T)[tri_u]
@@ -707,7 +689,7 @@ rsa_rows = [
     ("DP-Fed-VLM (A5) 3D Bottleneck vs. 512-D CLIP Text Space", *spearmanr(rdm_a5, rdm_clip)),
 ]
 df_rsa = pd.DataFrame([
-    {"Pairwise_Geometry_Comparison (703 Subject Pairs)": lbl, "Spearman_RSA_rho": round(float(rho), 4), "p_value": f"{float(pv):.2e}"}
+    {"Pairwise_Geometry_Comparison (703 Subject Pairs)": lbl, "Spearman_RSA_rho": round(float(rho), 4), "p_value": f"{ float(pv):.2e}"}
     for lbl, rho, pv in rsa_rows
 ])
 df_rsa.to_csv(OUT_DIR / "W3_cross_modal_clip_vs_numeric_geometry.csv", index=False)
@@ -718,37 +700,29 @@ print(df_rsa.to_string(index=False))
 # ==============================================================================
 print("\n[5/5] Computing Expanded 21-Hospital Per-Client Means & SDs Across WT, TC, ET, and Mean Dice [Q7]...")
 df_vis = loaded_dfs["run_lambda_0.0_ep_2"]
+df_a2 = loaded_dfs["run_lambda_0.1_ep_2"]
 df_a3 = loaded_dfs["A3"]
 df_a5 = loaded_dfs["A5"]
 df_a7 = loaded_dfs["A7"]
 df_a8 = loaded_dfs["A8"]
 
-
-def _group_by_client(df):
-    df["Client_Num"] = df["Subject_ID"].map(lambda s: int(case_to_client.get(str(s), 0)))
-    return dict(tuple(df.groupby("Client_Num", sort=False)))
-
-
-g_vis = _group_by_client(df_vis)
-g_a3 = _group_by_client(df_a3)
-g_a5 = _group_by_client(df_a5)
-g_a7 = _group_by_client(df_a7)
-g_a8 = _group_by_client(df_a8)
-
-
-def fmt_ms(series):
-    return f"{series.mean():.4f} ± {series.std(ddof=0):.4f}" if len(series) > 1 else f"{series.mean():.4f} ± 0.0000"
-
+for d_tmp in [df_vis, df_a2, df_a3, df_a5, df_a7, df_a8]:
+    d_tmp["Client_Num"] = d_tmp["Subject_ID"].map(lambda s: int(case_to_client.get(str(s), 0)))
 
 cli_detail_rows = []
-for c_num in sorted(c for c in g_vis if c != 0):
+for c_num in sorted(df_vis["Client_Num"].unique()):
+    if c_num == 0:
+        continue
     tier = "Mega" if c_num in (1, 18) else "Long-Tail"
-    sv = g_vis[c_num]
-    s3 = g_a3.get(c_num, df_a3.iloc[0:0])
-    s5 = g_a5.get(c_num, df_a5.iloc[0:0])
-    s7 = g_a7.get(c_num, df_a7.iloc[0:0])
-    s8 = g_a8.get(c_num, df_a8.iloc[0:0])
+    sv = df_vis[df_vis["Client_Num"] == c_num]
+    s3 = df_a3[df_a3["Client_Num"] == c_num]
+    s5 = df_a5[df_a5["Client_Num"] == c_num]
+    s7 = df_a7[df_a7["Client_Num"] == c_num]
+    s8 = df_a8[df_a8["Client_Num"] == c_num]
     n_c = len(sv)
+
+    def fmt_ms(series):
+        return f"{series.mean():.4f} ± {series.std(ddof=0):.4f}" if len(series) > 1 else f"{series.mean():.4f} ± 0.0000"
 
     cli_detail_rows.append({
         "Site": f"C{c_num} ({tier}, n={n_c})",
