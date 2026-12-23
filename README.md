@@ -8,10 +8,10 @@ Fed-VLM aligns 3D volumetric bottleneck features with frozen 512-D CLIP embeddin
 
 ## Key Highlights
 
-- **100% Report-Free 3D Volumetric Inference**: Synthesizes standardized 29-word clinical descriptions ($\le 49$ CLIP BPE tokens) from training mask volumes ($V_{\text{WT}}, V_{\text{TC}}, V_{\text{ET}}, V_{\text{ED}}$) and 3D Right-Anterior-Superior (RAS) centroids during training, while detaching both CLIP and the adapter at test time (`68.4 GFLOPs`, `~28 ms/volume`, zero clinical circularity or test-time PHI exposure).
-- **Prevents Adapter Spectral Rank Collapse**: Singular Value Decomposition (SVD) and 100-seed Marchenko-Pastur analyses show that naive non-IID adapter training collapses onto mega-client directions ($\text{sr} = 2.83 / 128$), whereas **Frozen Adapters (`A3`/`A13`, `0.0 MB` payload, exact $\varepsilon = 0$)**, **Frozen Semi-Orthogonal Projections (`A7`, $\kappa = 1.00$)**, **Branch-Selective `DP-FedAvg` (`A5`/`A8`)**, and **Trainable Spectral PEFT (`A10`, `6.50 KB` payload, $\kappa = 1.52, \text{sr} = 81.66$)** preserve conditioning and encoder semantic gradient flow.
-- **Branch-Selective Differential Privacy vs. Whole-Model DP Collapse**: Applying $L_2$ clipping ($C = 1.0$) and Gaussian noise ($\sigma_{\text{dp}} = 0.05$) strictly to the 328,704-parameter adapter (`DP-Fed-VLM`) eliminates white-box bias-gradient report re-identification (`100.0% -> 0.0%`, raising inferred tumor-volume error from `0.00 mL` to `62.37 mL` MAE) without corrupting 3D convolutional skip connections (unlike whole-model DP `A12`, which collapses segmentation to `0.2149` Mean Dice).
-- **14 Systematic Ablations / 17 Federated 50-Round Benchmarks (`A1`–`A14`)**: Verified across $N_{\text{val}} = 246$ held-out cases with 5,000-resample 95% bootstrap confidence intervals, Active-Surface and Penalized HD95, 21-hospital fairness breakdowns, and simultaneous 32-comparison Holm-Bonferroni and Global Benjamini-Hochberg FDR controls.
+- **100% Report-Free 3D Volumetric Inference**: Synthesizes standardized 29-word clinical descriptions ($\le 49$ CLIP BPE tokens) from training mask volumes ($V_{\mathrm{WT}}, V_{\mathrm{TC}}, V_{\mathrm{ET}}, V_{\mathrm{ED}}$) and 3D Right-Anterior-Superior (RAS) centroids during training, while detaching both CLIP and the adapter at test time (`68.4 GFLOPs`, `~28 ms/volume`, zero clinical circularity or test-time PHI exposure).
+- **Prevents Adapter Spectral Rank Collapse**: Singular Value Decomposition (SVD) and 100-seed Marchenko-Pastur analyses show that naive non-IID adapter training collapses onto mega-client directions ($\mathrm{sr} = 2.83 / 128$), whereas **Frozen Adapters (`A3`/`A13`, `0.0 MB` payload, exact $\varepsilon = 0$)**, **Frozen Semi-Orthogonal Projections (`A7`, $\kappa = 1.00$)**, **Branch-Selective `DP-FedAvg` (`A5`/`A8`)**, and **Trainable Spectral PEFT (`A10`, `6.50 KB` payload, $\kappa = 1.52, \mathrm{sr} = 81.66$)** preserve conditioning and encoder semantic gradient flow.
+- **Branch-Selective Differential Privacy vs. Whole-Model DP Collapse**: Applying $L_2$ clipping ($C = 1.0$) and Gaussian noise ($\sigma_{\mathrm{dp}} = 0.05$) strictly to the 328,704-parameter adapter (`DP-Fed-VLM`) eliminates white-box bias-gradient report re-identification (`100.0% -> 0.0%`, raising inferred tumor-volume error from `0.00 mL` to `62.37 mL` MAE) without corrupting 3D convolutional skip connections (unlike whole-model DP `A12`, which collapses segmentation to `0.2149` Mean Dice).
+- **14 Systematic Ablations / 17 Federated 50-Round Benchmarks (`A1`–`A14`)**: Verified across $N_{\mathrm{val}} = 246$ held-out cases with 5,000-resample 95% bootstrap confidence intervals, Active-Surface and Penalized HD95, 21-hospital fairness breakdowns, and simultaneous 32-comparison Holm-Bonferroni and Global Benjamini-Hochberg FDR controls.
 
 ---
 
@@ -22,7 +22,7 @@ All experiments use the publicly available, de-identified **RSNA-ASNR-MICCAI Bra
 - **Official Data Portal (Synapse ID `syn27046444`)**: https://www.synapse.org/Synapse:syn27046444/wiki/616571
 - **Client Partitioning & Deterministic Split**:
   - Institutional mapping ($K = 23$ sites): `src/clients.csv`
-  - Exact Seed=42 client-stratified 80/20 split ($N_{\text{train}} = 1,005$; full held-out cohort $N_{\text{val,full}} = 246$ across 21 active validation hospitals; site-balanced fast monitoring subset $N_{\text{val,fast}} = 38$): `experiments/train_val_split.json`
+  - Exact Seed=42 client-stratified 80/20 split ($N_{\mathrm{train}} = 1,005$; full held-out cohort $N_{\mathrm{val,full}} = 246$ across 21 active validation hospitals; site-balanced fast monitoring subset $N_{\mathrm{val,fast}} = 38$): `experiments/train_val_split.json`
 
 *(Note: Raw `.nii.gz` and preprocessed `.npz` patient MRI scans are governed by the Synapse/FeTS data usage agreement and are not redistributed in this repository.)*
 
@@ -37,14 +37,14 @@ flowchart LR
     S3 --> S4["Stage 4: Report-Free 3D Inference<br/>& 32-Test Non-Parametric Evaluation"]
 ```
 
-1. **Stage 1 (`src/preprocess_monai.py`, `src/synth_captions.py`, `src/clip_text_embed.py`)**: Co-registered 4-channel mpMRI volumes and ground-truth masks are standardized to RAS orientation, resampled to $1.0\text{ mm}^3$ isotropic spacing, foreground-cropped, Z-score normalized over non-zero intracranial voxels per channel, and padded/cropped to $4 \times 128 \times 128 \times 128$. Training masks are converted into 29-word morphological descriptions and encoded into frozen 512-D `openai/clip-vit-base-patch32` vectors.
-2. **Stage 2 (`src/vlm_adapter.py`, `src/train_ablation_A10_spectral_adapter.py`)**: A 4,705,748-parameter 3D SegResNet extracts $128 \times 16^3$ bottleneck features. A zero-BatchNorm/zero-LayerNorm `VLMAdapter` (328,704 params, `1.31 MB`) or `SpectralVLMAdapter` ($W_\ell = U_\ell \operatorname{diag}(s_\ell) V_\ell^\top$, 1,664 trainable params, `6.50 KB`) projects pooled features onto $\mathbb{S}^{511}$ under compound $\mathcal{L}_{\text{DiceCE}} + \lambda_{\text{VLM}} \mathcal{L}_{\text{VLM}}$.
-3. **Stage 3 (`src/train_fedavg2.py`, `src/train_ablation_A5.py`)**: Across $R = 50$ synchronous rounds ($m = 6/23$ hospitals uniformly sampled per round, $E = 2$ local epochs, batch size $B = 1$, FP16 AMP), global updates are aggregated via sample-proportional FedAvg, with branch-selective DP ($C = 1.0, \sigma_{\text{dp}} = 0.05$) protecting adapter updates.
+1. **Stage 1 (`src/preprocess_monai.py`, `src/synth_captions.py`, `src/clip_text_embed.py`)**: Co-registered 4-channel mpMRI volumes and ground-truth masks are standardized to RAS orientation, resampled to $1.0\ \mathrm{mm}^3$ isotropic spacing, foreground-cropped, Z-score normalized over non-zero intracranial voxels per channel, and padded/cropped to $4 \times 128 \times 128 \times 128$. Training masks are converted into 29-word morphological descriptions and encoded into frozen 512-D `openai/clip-vit-base-patch32` vectors.
+2. **Stage 2 (`src/vlm_adapter.py`, `src/train_ablation_A10_spectral_adapter.py`)**: A 4,705,748-parameter 3D SegResNet extracts $128 \times 16^3$ bottleneck features. A zero-BatchNorm/zero-LayerNorm `VLMAdapter` (328,704 params, `1.31 MB`) or `SpectralVLMAdapter` ($W_\ell = U_\ell \, \mathrm{diag}(s_\ell) \, V_\ell^\top$, 1,664 trainable params, `6.50 KB`) projects pooled features onto $\mathbb{S}^{511}$ under compound loss $L_{\mathrm{DiceCE}} + \lambda_{\mathrm{VLM}} L_{\mathrm{VLM}}$.
+3. **Stage 3 (`src/train_fedavg2.py`, `src/train_ablation_A5.py`)**: Across $R = 50$ synchronous rounds ($m = 6/23$ hospitals uniformly sampled per round, $E = 2$ local epochs, batch size $B = 1$, FP16 AMP), global updates are aggregated via sample-proportional FedAvg, with branch-selective DP ($C = 1.0, \sigma_{\mathrm{dp}} = 0.05$) protecting adapter updates.
 4. **Stage 4 (`src/visualize_inference.py`, `src/eval_metrics.py`, `src/update_manuscript_round2_after_gpu.py`)**: At inference, the text encoder and adapter are detached; unseen 4-channel MRI volumes pass solely through the trained 3D SegResNet backbone.
 
 ---
 
-## Summary of Held-Out Benchmark Results ($N_{\text{val}} = 246$)
+## Summary of Held-Out Benchmark Results (N = 246)
 
 | Configuration / Ablation | Adapter Payload / Dir | 50-Rd Traffic ($m=6$) | WT Dice | TC Dice | ET Dice | Global Mean Dice | Long-Tail 19-Site ET |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -55,7 +55,7 @@ flowchart LR
 | **`FednnU-Net` 6-Level 3D `DynUNet` (`A14`, 16.67M)** | `0.00 MB` ($\lambda=0$) | `40.00 GB` | `0.7353` | `0.8263` | `0.8098` | `0.7904` | `0.6985` |
 | **Vision-Only 3D SegResNet FL Baseline ($\lambda=0$)** | `0.00 MB` ($\lambda=0$) | `10.77 GB` | `0.7489` | `0.8213` | `0.8091` | `0.7931` | `0.7083` |
 | **Fed-VLM Standard Trainable MLP (`A2`)** | `1.31 MB` | `11.56 GB` | `0.7344` | `0.8255` | `0.8071` | `0.7890` | `0.6953` |
-| **Fed-VLM Multi-Style $k \bmod 3$ (`A4`)** | `1.31 MB` | `11.56 GB` | `0.7282` | `0.8258` | `0.8105` | `0.7882` | `0.7077` |
+| **Fed-VLM Multi-Style `k mod 3` (`A4`)** | `1.31 MB` | `11.56 GB` | `0.7282` | `0.8258` | `0.8105` | `0.7882` | `0.7077` |
 | **Fed-VLM Frozen Random (`A3` S=42 / `A13` S=123)** | **`0.00 MB`** ($\varepsilon=0$) | **`10.77 GB`** | `0.7106 / 0.7203` | `0.8250 / 0.8296` | `0.8209 / 0.8090` | `0.7855 / 0.7863` | `0.7224 / 0.7030` |
 | **Fed-VLM Frozen Semi-Orthogonal (`A7`, $\kappa=1.00$)** | **`0.00 MB`** ($\varepsilon=0$) | **`10.77 GB`** | `0.7211` | `0.8311` | `0.8134` | `0.7885` | `0.7137` |
 | **Fed-VLM Spectral Adapter PEFT (`A10`, Ours)** | **`6.50 KB`** | **`10.774 GB`** | **`0.7582`** | `0.8250` | `0.8200` | **`0.8011`** | `0.7331` |
@@ -106,7 +106,7 @@ fets_project/
 
 ## Installation & Environment Setup
 
-Tested on Python 3.10+ with PyTorch (CUDA-enabled GPU with $\ge 8\text{ GB}$ VRAM recommended for 3D SegResNet runs; $\ge 10\text{ GB}$ VRAM for 16.67M 3D `DynUNet` `A14`):
+Tested on Python 3.10+ with PyTorch (CUDA-enabled GPU with $\ge 8\ \mathrm{GB}$ VRAM recommended for 3D SegResNet runs; $\ge 10\ \mathrm{GB}$ VRAM for 16.67M 3D `DynUNet` `A14`):
 
 ```bash
 pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
